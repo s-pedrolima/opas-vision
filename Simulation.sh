@@ -85,7 +85,13 @@ case $MODE in
         fi
         run_python_script "ACP/watcher.py" "ACP - Watcher" "$WATCHER_ARGS"
 
-        log_message "✅ All layers started! Dashboard: http://localhost:1881/dashboard/page1"
+        # 6. Camada ACP: Interface Web de Gestão (Nível 3 MOM/APM, porta 8090)
+        log_message "🖥️ Starting ACP Management Console..."
+        run_python_script "ACP/console.py" "ACP - Management Console"
+
+        log_message "✅ All layers started!"
+        log_message " Level 2 Local HMI (Node-RED): http://localhost:1881/dashboard/page1"
+        log_message " Level 3 ACP Management Console: http://localhost:8090"
         ;;
 
     stop)
@@ -93,13 +99,13 @@ case $MODE in
 
         # Envia SIGINT primeiro para o Historian fechar o estado atual como 'shutdown'
         log_message "🐍 Stopping Python services gracefully..."
-        for script in "ACP/watcher.py" "OCF/historian.py" "Field/IO_Simulation.py" "OCF/opcua_server.py"; do
+        for script in "ACP/console.py" "ACP/watcher.py" "OCF/historian.py" "Field/IO_Simulation.py" "OCF/opcua_server.py"; do
             pkill -INT -f "$script" 2>/dev/null || true
         done
         sleep 2
 
         # Garante encerramento caso algum processo ainda esteja vivo
-        for script in "ACP/watcher.py" "OCF/historian.py" "Field/IO_Simulation.py" "OCF/opcua_server.py"; do
+        for script in "ACP/console.py" "ACP/watcher.py" "OCF/historian.py" "Field/IO_Simulation.py" "OCF/opcua_server.py"; do
             pkill -f "$script" 2>/dev/null || true
         done
 
@@ -119,7 +125,7 @@ case $MODE in
         docker service ls --filter name=dcn-ws 2>/dev/null || true
 
         echo -e "\n🐍 Python Services:"
-        pgrep -af "opcua_server.py|IO_Simulation.py|historian.py|watcher.py" || echo "  No active scripts"
+        pgrep -af "opcua_server.py|IO_Simulation.py|historian.py|watcher.py|console.py" || echo "  No active scripts"
 
         echo -e "\n🧪 Active Faults:"
         if [ -f "$SCRIPT_DIR/Field/faults.json" ]; then
@@ -137,7 +143,7 @@ case $MODE in
         echo "Usage: $0 {start [--dry-run]|stop|status}"
         echo ""
         echo "Commands:"
-        echo "  start            - Start OPC UA, Docker stack, Simulation, Historian, and Watcher"
+        echo "  start            - Start OPC UA, Docker stack, Simulation, Historian, Watcher, and ACP Console"
         echo "  start --dry-run  - Same as start, but Watcher runs without calling the LLM API"
         echo "  stop             - Stop all Python services and remove Docker stack"
         echo "  status           - Show Docker stack, Python services, and active faults"

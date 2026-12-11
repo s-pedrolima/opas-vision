@@ -35,6 +35,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "OCF" / "data" / "historian.db"
 PLC_XML_PATH = PROJECT_ROOT / "DCN" / "Controller" / "plc.xml"
 INCIDENTS_DIR = PROJECT_ROOT / "ACP" / "incidents"
+WORK_ORDERS_DIR = PROJECT_ROOT / "ACP" / "work_orders"
 
 DOCKER_STACK_NAME = "dcn-ws"
 
@@ -612,6 +613,11 @@ def _parse_incident_markdown(path: Path) -> dict[str, Any]:
         text,
         re.MULTILINE,
     )
+    asset_match = re.search(
+        r"-\s*\*\*(?:Asset|Ativo|DCN):\*\*\s*`?([^`\n]+?)`?\s*$",
+        text,
+        re.MULTILINE,
+    )
     ts_match = re.search(
         r"-\s*\*\*(?:Data/Hora|Timestamp):\*\*\s*(.+)$",
         text,
@@ -646,6 +652,7 @@ def _parse_incident_markdown(path: Path) -> dict[str, Any]:
 
     return {
         "file": path.name,
+        "dcn_id": asset_match.group(1).strip() if asset_match else DCN_ID,
         "kind": kind_match.group(1).strip() if kind_match else "unknown",
         "timestamp": ts_match.group(1).strip() if ts_match else "unknown",
         "trigger": trigger_match.group(1).strip() if trigger_match else "unknown",
@@ -672,6 +679,78 @@ def get_recent_incidents(limit: int = 5) -> dict[str, Any]:
         "total_incidents_stored": len(files),
         "returned_count": len(selected),
         "incidents": [_parse_incident_markdown(f) for f in selected],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 7: Ordens de Serviço abertas/em andamento em ACP/work_orders/
+# ---------------------------------------------------------------------------
+def get_open_work_orders(limit: int = 10) -> dict[str, Any]:
+    """
+    Lista Ordens de Serviço (Work Orders) atualmente ativas (`OPEN` ou `ACKNOWLEDGED`)
+    em `ACP/work_orders/`, mais recentes primeiro, de forma compacta (Context Hygiene).
+
+    Permite ao agente verificar se já existe uma WO cobrindo o mesmo componente/falha
+    antes de decidir abrir um novo ticket autonomamente.
+    """
+    safe_limit = max(1, min(int(limit), 30))
+
+    if not WORK_ORDERS_DIR.exists():
+        return {
+            "server_time_utc": _now_utc_iso(),
+            "total_work_orders_stored": 0,
+            "open_count": 0,
+            "returned_count": 0,
+            "work_orders": [],
+        }
+
+    files = sorted(WORK_ORDERS_DIR.glob("*.json"), reverse=True)
+    active_orders: list[dict[str, Any]] = []
+
+    for path in files:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+
+        status = str(payload.get("status", "OPEN")).strip().upper()
+        if status not in ("OPEN", "ACKNOWLEDGED"):
+            continue
+
+        conf_raw = payload.get("confidence")
+        conf_level = (
+            str(conf_raw.get("level", "UNKNOWN"))
+            if isinstance(conf_raw, dict)
+            else str(conf_raw or "UNKNOWN")
+        )
+        summary = str(payload.get("diagnosis_summary", "")).strip()
+        if len(summary) > 320:
+            summary = summary[:317] + "..."
+
+        active_orders.append(
+            {
+                "ticket_id": payload.get("ticket_id"),
+                "status": status,
+                "created_at_utc": payload.get("created_at_utc"),
+                "created_by": payload.get("created_by"),
+                "dcn_id": payload.get("dcn_id", DCN_ID),
+                "severity": payload.get("severity"),
+                "component": payload.get("component"),
+                "title": payload.get("title"),
+                "confidence": conf_level,
+                "diagnosis_summary": summary,
+            }
+        )
+
+    selected = active_orders[:safe_limit]
+    return {
+        "server_time_utc": _now_utc_iso(),
+        "total_work_orders_stored": len(files),
+        "open_count": len(active_orders),
+        "returned_count": len(selected),
+        "work_orders": selected,
     }
 
 
@@ -802,6 +881,30 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_open_work_orders",
+            "description": (
+                "Lists currently active maintenance work orders (status `OPEN` or "
+                "`ACKNOWLEDGED`) in `ACP/work_orders/`, newest first, with ticket_id, "
+                "status, timestamp, severity, component, title, confidence, and summary. "
+                "Always call this before deciding whether to open a new maintenance ticket "
+                "so you can avoid creating duplicates for an already-tracked issue."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of active work orders to return (1 to 30, default 10).",
+                        "default": 10,
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
 ]
 
 # Mapa nome -> função Python real (usado pelo Agent Loop quando a LLM pedir uma tool)
@@ -812,6 +915,7 @@ TOOL_REGISTRY = {
     "read_plc_logic": read_plc_logic,
     "get_docker_status": get_docker_status,
     "get_recent_incidents": get_recent_incidents,
+    "get_open_work_orders": get_open_work_orders,
 }
 
 
@@ -849,6 +953,7 @@ if __name__ == "__main__":
         ("read_plc_logic", {}),
         ("get_docker_status", {"tail_logs": 5}),
         ("get_recent_incidents", {"limit": 5}),
+        ("get_open_work_orders", {"limit": 10}),
     ]
 
     for tool_name, tool_args in tests:

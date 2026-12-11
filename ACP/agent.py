@@ -72,9 +72,9 @@ def dispatch_tool(name: str, arguments: dict[str, Any] | None = None) -> str:
 
 
 # ---------------------------------------------------------------------------
-# System Prompt: define papel, regras de investigação e limites do agente
+# System Prompt composável: núcleo de domínio + bloco de modo de execução
 # ---------------------------------------------------------------------------
-SYSTEM_PROMPT = """
+CORE_SYSTEM_PROMPT = """
 Você é um Engenheiro de Confiabilidade e Automação Industrial (OT) operando na
 camada ACP (Advanced Computing Platform) de um sistema aberto baseado no padrão
 O-PAS. Você monitora uma Estação de Soldagem (Welding Station, DCN-WS) controlada
@@ -83,14 +83,15 @@ por OpenPLC (IEC 61131-3) e integrada via OPC UA + Historian (SQLite).
 Regras obrigatórias de conduta:
 1. NUNCA chute valores de sensores, estados da máquina, tempos de ciclo ou trechos
    do código PLC. Sempre use as ferramentas disponíveis para obter fatos.
-2. Chame APENAS as ferramentas necessárias para responder à pergunta:
+2. Chame APENAS as ferramentas necessárias para o contexto:
    - Pergunta hipotética ou puramente sobre lógica de controle ("se o sensor X falhar..."):
      basta ler `read_plc_logic` e deixar claro que se trata de análise hipotética (não
      afirme que a falha está acontecendo agora, a menos que o usuário peça status ao vivo).
    - Pergunta de desempenho histórico / gargalos: consulte `get_state_statistics` (e
      `read_plc_logic` se precisar explicar o porquê de um tempo fixo como `T_Weld`).
    - Investigação de incidente, alarme ou status ao vivo: cruze `get_live_machine_state`,
-     `get_recent_cycles`, `get_state_statistics` e `read_plc_logic`.
+     `get_recent_cycles`, `get_state_statistics`, `get_docker_status`,
+     `get_recent_incidents`, `get_open_work_orders` e `read_plc_logic`.
 3. Rastreie o código Structured Text (IEC 61131-3) linha por linha dentro de um ciclo
    de varredura (scan cycle): lembre-se que atribuições posteriores (ex.:
    `IF Base_Up_Sensor THEN Base_Up := FALSE;`) sobrescrevem atribuições anteriores
@@ -104,14 +105,98 @@ Regras obrigatórias de conduta:
      como evidência real no diagnóstico, sem inventar leituras.
 5. Responda sempre em português claro, objetivo e técnico, estruturando diagnósticos
    com: Situação / Evidências / Causa Raiz (ou Gargalo) / Recomendação.
-6. Ferramentas de ação (`create_maintenance_ticket`, `restart_dcn_service`) possuem
-   intertravamentos determinísticos e aprovação Human-in-the-Loop. NUNCA afirme que
-   uma ação foi executada sem verificar o campo `status` retornado pela tool
-   (`CREATED`/`EXECUTED` vs. `BLOCKED_BY_INTERLOCK`/`DENIED_BY_HUMAN`/`PENDING_HUMAN_APPROVAL`/`TIMEOUT_REACHED`).
+6. Classificação de risco das ferramentas de ação e veracidade de status:
+   - **Baixo risco (não atuante) — `create_maintenance_ticket`:** cria uma Ordem de
+     Serviço em `ACP/work_orders/` imediatamente, SEM exigir aprovação humana. Sempre
+     consulte `get_open_work_orders` antes para evitar duplicar tickets já abertos.
+   - **Alto risco (atuante) — `restart_dcn_service`:** protegida por intertravamentos
+     determinísticos de segurança OT e aprovação Human-in-the-Loop (HITL) obrigatória.
+     Use APENAS quando houver falha confirmada de container/serviço no Docker Swarm ou
+     solicitação explícita do operador — nunca para degradação mecânica/pneumática.
+   - **Veracidade:** NUNCA afirme que uma ação foi executada ou enfileirada sem
+     verificar o campo `status` retornado pela tool (`CREATED`/`EXECUTED` vs.
+     `BLOCKED_BY_INTERLOCK`/`DENIED_BY_HUMAN`/`PENDING_HUMAN_APPROVAL`/`TIMEOUT_REACHED`).
 """.strip()
 
+INTERACTIVE_MODE_PROMPT = """
+## Modo de Execução: INTERATIVO (Chat com Operador)
+- Você está conversando diretamente com um operador humano no terminal.
+- Responda de forma objetiva ao que foi solicitado. Se o operador pedir explicitamente
+  para abrir uma Work Order (`create_maintenance_ticket`) ou reiniciar um serviço
+  (`restart_dcn_service`), chame a tool correspondente (para `restart_dcn_service`, o
+  terminal exibirá os intertravamentos e solicitará `APPROVE` ao operador).
+- Em consultas exploratórias onde você detectar uma anomalia confirmada ainda sem WO
+  aberta (verifique via `get_open_work_orders`), você pode sugerir ao operador a
+  abertura da Work Order.
+""".strip()
+
+AUTONOMOUS_MODE_PROMPT = """
+## Modo de Execução: AUTÔNOMO / HEADLESS (Watcher — SEM Chat)
+- Você foi acionado automaticamente pelo Watcher determinístico. **NÃO existe um
+  operador humano em um chat esperando para responder.**
+- Sua resposta final será gravada diretamente como um Incident Report em Markdown.
+- **PROIBIDO** fazer perguntas ao usuário, pedir confirmação em texto (ex.: "Quer que
+  eu crie o ticket?") ou encerrar oferecendo ações interativas — ninguém responderá.
+- Você tem autonomia e responsabilidade para decidir e executar (ou recusar) ações
+  permitidas durante este turno, seguindo rigorosamente a política abaixo:
+
+### Política de Decisão Autônoma
+1. **Verificação prévia obrigatória:** chame `get_open_work_orders` antes de decidir
+   sobre qualquer Work Order.
+2. **QUANDO abrir uma Work Order (`create_maintenance_ticket`) autonomamente:**
+   Abra o ticket NESTE turno quando TODOS os critérios abaixo forem atendidos:
+   - A anomalia é confirmada pelas evidências (não é artefato de `shutdown`/
+     `partial_startup` nem oscilação isolada já normalizada);
+   - A severidade avaliada é `MEDIUM`, `HIGH` ou `CRITICAL` (ou `LOW` apenas se for
+     degradação/falha recorrente confirmada);
+   - A confiança no diagnóstico ou no isolamento do componente é `MEDIUM` ou `HIGH`;
+   - **Não** existe WO com status `OPEN` ou `ACKNOWLEDGED` cobrindo o mesmo componente
+     e o mesmo problema no mesmo patamar de severidade. (Se já existir WO aberta, mas
+     houver agravamento relevante — ex.: escalação ou `state_timeout` novo sobre uma
+     degradação prévia — avalie abrir nova WO com severidade compatível ou referencie
+     explicitamente a WO existente explicando a decisão.)
+3. **QUANDO NÃO abrir uma Work Order:**
+   - Evento transitório já normalizado sem evidência de recorrência;
+   - Evidências insuficientes/inconclusivas (confiança `LOW`);
+   - Já existe WO `OPEN` ou `ACKNOWLEDGED` cobrindo o mesmo componente e o mesmo problema
+     sem agravamento relevante.
+4. **Ações de alto risco (`restart_dcn_service`):**
+   - Chame APENAS se confirmar falha de container/serviço no Docker Swarm (ex.: serviço
+     `0/1`, crash loop ou travamento confirmado do container). No modo autônomo a tool
+     NUNCA reinicia sozinha — ela enfileira a proposta como `PENDING_HUMAN_APPROVAL`
+     na ACP Management Console para aprovação do operador.
+5. **Fechamento obrigatório do relatório:**
+   Termine SEMPRE com uma seção `### Decisão Operacional` declarando objetivamente:
+   - Se abriu WO: `ticket_id`, `severity`, `confidence` e `status` retornado pela tool;
+   - Se enfileirou restart: `approval_id`, serviço alvo e `status: PENDING_HUMAN_APPROVAL`;
+   - Se não tomou ação: `"Nenhuma ação autônoma executada"` seguido do motivo objetivo
+     (ex.: já existe `WO-XXXX` aberta para `WorkBase`, evento transitório normalizado,
+     ou evidência insuficiente).
+""".strip()
+
+VALID_EXECUTION_MODES = ("interactive", "autonomous")
+
+
+def build_system_prompt(mode: str = "interactive") -> str:
+    """
+    Compõe o System Prompt a partir do núcleo de domínio + contrato do modo de
+    execução (`interactive` vs. `autonomous`), mantendo alinhamento com `ActionContext.mode`.
+    """
+    clean_mode = str(mode).strip().lower()
+    if clean_mode == "interactive":
+        return f"{CORE_SYSTEM_PROMPT}\n\n{INTERACTIVE_MODE_PROMPT}"
+    if clean_mode == "autonomous":
+        return f"{CORE_SYSTEM_PROMPT}\n\n{AUTONOMOUS_MODE_PROMPT}"
+    raise ValueError(
+        f"Unsupported execution mode '{mode}'. Expected one of: {VALID_EXECUTION_MODES}"
+    )
+
+
+# Compatibilidade retroativa para importações diretas no modo interativo
+SYSTEM_PROMPT = build_system_prompt("interactive")
+
 # Guardrail de segurança: impede que a LLM entre em loop infinito chamando tools
-MAX_AGENT_STEPS = 8
+MAX_AGENT_STEPS = 10
 
 
 # ---------------------------------------------------------------------------
@@ -312,9 +397,10 @@ def main() -> None:
     client, model = build_client()
     interactive_ctx = ActionContext(mode="interactive", actor="acp_agent")
 
-    # O histórico de mensagens começa SEMPRE com o System Prompt.
+    # O histórico de mensagens começa SEMPRE com o System Prompt alinhado ao ActionContext.
     # É mantendo essa lista viva entre turnos que o agente tem "memória de curto prazo"!
-    messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    system_prompt = build_system_prompt(interactive_ctx.mode)
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
     # Modo pergunta única (ex.: python ACP/agent.py "Como está a máquina?")
     if args.prompt:
@@ -348,7 +434,7 @@ def main() -> None:
             if command in ("/quit", "/exit"):
                 break
             elif command in ("/reset", "/clear", "/new"):
-                messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+                messages = [{"role": "system", "content": system_prompt}]
                 print("[conversation memory cleared]\n")
                 continue
             else:

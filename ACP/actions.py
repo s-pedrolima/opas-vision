@@ -32,9 +32,11 @@ Self-test determinístico das barreiras (sem Docker real e sem LLM):
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -63,6 +65,17 @@ VALID_SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 VALID_CONFIDENCES = ("LOW", "MEDIUM", "HIGH")
 VALID_TICKET_STATUSES = ("OPEN", "ACKNOWLEDGED", "CLOSED")
 VALID_APPROVAL_DECISIONS = ("APPROVE", "REJECT")
+ACTIVE_WORK_ORDER_STATUSES = frozenset({"OPEN", "ACKNOWLEDGED"})
+# Terms that describe where/when an alarm was observed rather than the underlying fault.
+_ISSUE_TEXT_STOPWORDS = frozenset(
+    "a ao aos as com da das de do dos e em enquanto entre na nas no nos ou para por que se sem sob um uma uns umas"
+    " the a an and as at by for from in into of on or the to with"
+    " estado state ciclo cycle fase stage etapa processo process maquina machine equipamento equipment"
+    " incidente incident alarme alarm detectado detected identificado identified"
+    " lento lenta lentos lentas atraso slow slower degradation degradacao problema problem"
+    " sistema system componente component operacao operation"
+    .split()
+)
 DOCKER_RESTART_TIMEOUT_SEC = 90.0
 
 
@@ -120,6 +133,69 @@ def append_audit_log(
     }
     with ctx.audit_log_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _normalize_issue_text(value: str) -> set[str]:
+    """Return meaningful normalized terms, ignoring cycle-stage wording."""
+    folded = (
+        unicodedata.normalize("NFKD", str(value))
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .lower()
+    )
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", folded)
+        if len(token) >= 3 and token not in _ISSUE_TEXT_STOPWORDS
+    }
+
+
+def _canonical_work_order_component(value: str) -> str:
+    """Treat WorkBase and its up/down strokes as the same physical axis."""
+    folded = (
+        unicodedata.normalize("NFKD", str(value))
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .lower()
+    )
+    compact = re.sub(r"[^a-z0-9]", "", folded)
+    if compact in {"workbase", "baseup", "basedown", "baseaxis", "eixobase"}:
+        return "base"
+    return compact
+
+
+def _find_duplicate_work_order(
+    component: str,
+    title: str,
+    diagnosis_summary: str,
+    ctx: ActionContext,
+) -> dict[str, Any] | None:
+    """Find an active WO for the same component and underlying issue."""
+    canonical_component = _canonical_work_order_component(component)
+    new_terms = _normalize_issue_text(f"{title} {diagnosis_summary}")
+    if not canonical_component or len(new_terms) < 3:
+        return None
+
+    for path, ticket in _load_json_records(ctx.work_orders_dir):
+        status = str(ticket.get("status", "OPEN")).strip().upper()
+        if status not in ACTIVE_WORK_ORDER_STATUSES:
+            continue
+        existing_component = _canonical_work_order_component(
+            str(ticket.get("component", ""))
+        )
+        if existing_component != canonical_component:
+            continue
+
+        existing_terms = _normalize_issue_text(
+            f"{ticket.get('title', '')} {ticket.get('diagnosis_summary', '')}"
+        )
+        shared_terms = new_terms & existing_terms
+        # Requiring several issue-specific terms avoids suppressing unrelated faults
+        # on the same component. Stage/state names are excluded above, so the same
+        # fault detected during different cycle stages still matches.
+        if len(shared_terms) >= 3:
+            return {**ticket, "file": path.name, "matched_terms": sorted(shared_terms)}
+    return None
 
 
 def read_audit_log(limit: int = 100, ctx: ActionContext | None = None) -> list[dict[str, Any]]:
@@ -354,6 +430,33 @@ def create_maintenance_ticket(
         err = {"status": "REJECTED", "error": f"Invalid confidence '{confidence}'. Allowed: {VALID_CONFIDENCES}"}
         append_audit_log(active_ctx, "create_maintenance_ticket", raw_args, "BLOCKED_BY_VALIDATION", None, err)
         return err
+
+    duplicate = _find_duplicate_work_order(
+        str(component), str(title), str(diagnosis_summary), active_ctx
+    )
+    if duplicate is not None:
+        result = {
+            "status": "DUPLICATE",
+            "ticket_id": duplicate.get("ticket_id"),
+            "existing_status": str(duplicate.get("status", "OPEN")).strip().upper(),
+            "component": duplicate.get("component"),
+            "title": duplicate.get("title"),
+            "file": duplicate.get("file"),
+            "matched_terms": duplicate["matched_terms"],
+            "message": (
+                "An active work order already tracks this component and issue; "
+                "no new work order was created."
+            ),
+        }
+        append_audit_log(
+            active_ctx,
+            "create_maintenance_ticket",
+            raw_args,
+            "DUPLICATE_ACTIVE_WORK_ORDER",
+            {"passed": True, "policy": "ACTIVE_WORK_ORDER_DEDUPLICATION"},
+            result,
+        )
+        return result
 
     active_ctx.work_orders_dir.mkdir(parents=True, exist_ok=True)
     ticket_id = f"WO-{uuid.uuid4().hex[:8].upper()}"
@@ -880,9 +983,11 @@ ACTION_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "with severity, affected component, evidence-based confidence level "
                 "(LOW/MEDIUM/HIGH), verified evidence list, and recommended actions. "
                 "Low-risk non-actuating action (NO human approval required; executes "
-                "immediately in both interactive and autonomous modes). Check "
-                "`get_open_work_orders` first to avoid opening duplicate tickets for an "
-                "already-tracked issue."
+                "immediately in both interactive and autonomous modes). The tool "
+                "automatically avoids duplicating the same active issue on a component; "
+                "it returns `DUPLICATE` with the existing ticket when one is already "
+                "OPEN or ACKNOWLEDGED. CLOSED work orders do not block a new ticket. "
+                "Still check `get_open_work_orders` first for operational context."
             ),
             "parameters": {
                 "type": "object",

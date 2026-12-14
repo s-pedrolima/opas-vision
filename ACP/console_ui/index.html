@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vision ACP | Operations Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile Top Bar (visible below 900px) -->
+    <header class="mobile-bar">
+      <div class="mobile-brand">
+        <span class="brand-swatch" aria-hidden="true"></span>
+        <span class="mobile-brand-name">Vision ACP</span>
+        <span class="mobile-brand-tag mono">L3 · MOM/APM</span>
+      </div>
+      <button id="mobileMenuBtn" class="mobile-menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false" aria-controls="sidebarRail">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square">
+          <path d="M3 5.5h14M3 10h14M3 14.5h14" />
+        </svg>
+        <span>Menu</span>
+      </button>
+    </header>
+    <div id="sidebarBackdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+
+    <!-- Left Zone-1 Control Rail -->
+    <aside id="sidebarRail" class="sidebar" aria-label="Operations Console Rail">
+      <div class="sidebar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="brand-mark-inner"></span>
+        </div>
+        <div>
+          <div class="brand-name">Vision ACP</div>
+          <div class="brand-sub mono">LEVEL 3 · MOM/APM</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="Primary Navigation">
+        <button class="nav-item active" data-view="fleet" type="button">
+          <span class="nav-item-lead">
+            <span class="nav-active-swatch" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <rect x="3" y="3" width="6" height="6" />
+              <rect x="11" y="3" width="6" height="6" />
+              <rect x="3" y="11" width="6" height="6" />
+              <rect x="11" y="11" width="6" height="6" />
+            </svg>
+            <span>Fleet</span>
+          </span>
+          <span id="navBadgeFleet" class="nav-count mono hidden">0</span>
+        </button>
+
+        <button class="nav-item" data-view="work-orders" type="button">
+          <span class="nav-item-lead">
+            <span class="nav-active-swatch" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <rect x="3.5" y="4" width="13" height="12.5" />
+              <path d="M6.5 8.5h7M6.5 12h4.5" stroke-linecap="square" />
+            </svg>
+            <span>Work Orders</span>
+          </span>
+          <span id="navBadgeTickets" class="nav-count mono hidden">0</span>
+        </button>
+
+        <button class="nav-item" data-view="approvals" type="button">
+          <span class="nav-item-lead">
+            <span class="nav-active-swatch" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M10 2.5 16.5 5v4.8c0 3.7-2.6 6.8-6.5 7.7-3.9-.9-6.5-4-6.5-7.7V5L10 2.5Z" />
+              <path d="m7.5 10.2 1.8 1.8 3.5-3.8" stroke-linecap="square" stroke-linejoin="miter" />
+            </svg>
+            <span>Approvals</span>
+          </span>
+          <span id="navBadgeApprovals" class="nav-count mono alert hidden">0</span>
+        </button>
+
+        <button class="nav-item" data-view="incidents" type="button">
+          <span class="nav-item-lead">
+            <span class="nav-active-swatch" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M10 3.2 17 15.8H3L10 3.2Z" stroke-linejoin="miter" />
+              <path d="M10 8v3.5M10 13.8h.01" stroke-linecap="square" />
+            </svg>
+            <span>Incidents</span>
+          </span>
+          <span id="navBadgeIncidents" class="nav-count mono hidden">0</span>
+        </button>
+
+        <button class="nav-item" data-view="audit" type="button">
+          <span class="nav-item-lead">
+            <span class="nav-active-swatch" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <circle cx="10" cy="10" r="6.8" />
+              <path d="M10 6.2V10l2.6 1.8" stroke-linecap="square" />
+            </svg>
+            <span>Audit Log</span>
+          </span>
+          <span id="navBadgeAudit" class="nav-count mono hidden">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <label class="operator-box">
+          <span class="operator-label">Operator</span>
+          <input id="operatorInput" type="text" value="pedro" maxlength="60" placeholder="operator name" />
+        </label>
+
+        <div class="sync-row">
+          <button id="togglePollBtn" class="sync-pill" type="button" title="Toggle live 3-second polling">
+            <span id="pollDot" class="live-dot active"></span>
+            <span id="pollLabel">Live · 3s</span>
+          </button>
+          <button id="refreshNowBtn" class="icon-btn rail-icon-btn" type="button" aria-label="Refresh telemetry now" title="Refresh now">
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square">
+              <path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.3" />
+              <path d="M16.5 3.5v3.2h-3.2" />
+            </svg>
+          </button>
+        </div>
+        <div id="lastUpdatedLabel" class="sync-time mono">Syncing...</div>
+      </div>
+    </aside>
+
+    <!-- Main Zone-8 Backlit Workspace -->
+    <main class="workspace">
+      <!-- Eleven-Step Neutral Zone Calibration Wedge -->
+      <div class="zone-wedge" aria-hidden="true">
+        <span class="zw-0"></span><span class="zw-1"></span><span class="zw-2"></span><span class="zw-3"></span><span class="zw-4"></span><span class="zw-5"></span><span class="zw-6"></span><span class="zw-7"></span><span class="zw-8"></span><span class="zw-9"></span><span class="zw-10"></span>
+      </div>
+
+      <div id="feedbackBanner" class="feedback-banner hidden" role="status" aria-live="polite"></div>
+
+      <!-- VIEW 1A: FLEET OVERVIEW -->
+      <section id="view-fleet" class="view active" aria-labelledby="fleetHeading">
+        <header class="page-header">
+          <div class="page-header-copy">
+            <h1 id="fleetHeading">Fleet Exposure &amp; Readiness</h1>
+            <p class="page-sub">Registered control nodes, timing tolerance bands, and maintenance authority</p>
+          </div>
+          <div class="kpi-strip">
+            <div class="kbox">
+              <span class="kbox-label">Nodes Online</span>
+              <strong id="sumAssets" class="kbox-val mono">0 / 0</strong>
+            </div>
+            <button class="kbox kbox-action" data-jump-view="work-orders" type="button">
+              <span class="kbox-label">Open Orders</span>
+              <strong id="sumTickets" class="kbox-val mono">0</strong>
+            </button>
+            <button class="kbox kbox-action" data-jump-view="approvals" type="button">
+              <span class="kbox-label">Pending HITL</span>
+              <strong id="sumApprovals" class="kbox-val mono">0</strong>
+            </button>
+          </div>
+        </header>
+
+        <!-- Primary Fleet Ledger Sheet -->
+        <section class="sheet" aria-label="Registered Control Nodes">
+          <div class="sheet-head">
+            <span class="sheet-head-title">Registered Fleet</span>
+            <span class="sheet-head-legend mono">±15% Nominal · Hatched ≥ +35% · Cross-Hatch Interlocked</span>
+          </div>
+          <div id="fleetGrid" class="fleet-ledger">
+            <div class="empty-ledger">Loading registered control nodes...</div>
+          </div>
+        </section>
+
+        <!-- Lower Two-Column Operational Ledger -->
+        <div class="fleet-lower">
+          <section class="sheet sheet-flex" aria-label="Subsystem Tolerance Bands">
+            <div class="sheet-head">
+              <span class="sheet-head-title">Subsystem Tolerance Bands</span>
+              <span id="fleetSubsystemMeta" class="sheet-head-legend mono">Recent 3-Cycle Median vs Baseline</span>
+            </div>
+            <div id="fleetSubsystemBands" class="sheet-body subsystem-band-list">
+              <div class="empty-ledger">Collecting subsystem timing baselines...</div>
+            </div>
+            <div class="tolerance-key" aria-label="Tolerance Hatch Legend">
+              <span class="tkey-item"><span class="tkey-swatch nominal" aria-hidden="true"></span><span>Nominal &lt;15%</span></span>
+              <span class="tkey-item"><span class="tkey-swatch warn" aria-hidden="true"></span><span>Watch 15–35%</span></span>
+              <span class="tkey-item"><span class="tkey-swatch drift" aria-hidden="true"></span><span>Drift ≥35%</span></span>
+              <span class="tkey-item"><span class="tkey-swatch conflict" aria-hidden="true"></span><span>Interlock 90°</span></span>
+            </div>
+          </section>
+
+          <section class="sheet" aria-label="Active Work Order Ledger">
+            <div class="sheet-head">
+              <span class="sheet-head-title">Active Work Order Ledger</span>
+              <button class="sheet-head-link" data-jump-view="work-orders" type="button">Open Queue</button>
+            </div>
+            <div id="fleetWorkOrderLedger" class="sheet-body wo-preview-list">
+              <div class="empty-ledger">Loading maintenance ledger...</div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW 1B: ASSET DETAIL DRILL-DOWN -->
+      <section id="view-asset-detail" class="view" aria-labelledby="detailName">
+        <div class="breadcrumb">
+          <button id="backToFleetBtn" class="link-btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square">
+              <path d="M12.5 4.5 7 10l5.5 5.5" />
+            </svg>
+            <span>Fleet</span>
+          </button>
+          <span class="crumb-sep">/</span>
+          <span id="detailCrumbId" class="mono crumb-id">Asset</span>
+        </div>
+
+        <header class="page-header">
+          <div class="page-header-copy">
+            <div class="title-row">
+              <h1 id="detailName">Asset Detail</h1>
+              <span id="detailHealthPill" class="pill pill-neutral">LOADING</span>
+              <span id="detailStatePill" class="pill pill-neutral mono">UNKNOWN</span>
+            </div>
+            <p id="detailMeta" class="page-sub">Control node diagnostics and live telemetry</p>
+          </div>
+          <div class="header-actions">
+            <a id="detailHmiLink" class="btn btn-secondary hidden" href="#" target="_blank" rel="noopener">
+              <span>Local HMI</span>
+              <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square">
+                <path d="M8 4.5h7.5V12M15.5 4.5 7 13" />
+              </svg>
+            </a>
+            <button id="detailTicketsBtn" class="btn btn-secondary" type="button">Work Orders</button>
+          </div>
+        </header>
+
+        <div id="detailSafetyAlert" class="conflict-banner hidden" role="alert"></div>
+
+        <!-- Asset KPIs -->
+        <div id="detailKpis" class="detail-kpi-grid"></div>
+
+        <!-- Asset Progressive-Disclosure Subtabs -->
+        <div class="underline-tabs" role="tablist" aria-label="Asset Inspection Views">
+          <button class="utab-btn active" data-asset-tab="performance" role="tab" aria-selected="true" type="button">Performance</button>
+          <button class="utab-btn" data-asset-tab="telemetry" role="tab" aria-selected="false" type="button">Live Signals &amp; Runtime</button>
+          <button class="utab-btn" data-asset-tab="interlocks" role="tab" aria-selected="false" type="button">Safety Interlocks</button>
+        </div>
+
+        <!-- Subtab: Performance -->
+        <div id="asset-tab-performance" class="utab-panel active">
+          <div class="stack-lg">
+            <section class="sheet">
+              <div class="sheet-head">
+                <span class="sheet-head-title">Subsystems &amp; Drift Tolerance</span>
+                <span id="detailStatsCount" class="sheet-head-legend mono">0 cycles</span>
+              </div>
+              <div class="table-wrap">
+                <table class="clean-table">
+                  <thead>
+                    <tr>
+                      <th>Subsystem</th>
+                      <th>Phase</th>
+                      <th>Baseline</th>
+                      <th>Recent</th>
+                      <th>Tolerance Band</th>
+                      <th>Drift</th>
+                      <th>Samples</th>
+                    </tr>
+                  </thead>
+                  <tbody id="detailSubsystemsBody">
+                    <tr><td colspan="7" class="muted">Loading subsystem baselines...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="sheet">
+              <div class="sheet-head">
+                <span class="sheet-head-title">Process Phases</span>
+                <span class="sheet-head-legend mono">Duration Distribution Across Completed Transitions</span>
+              </div>
+              <div class="table-wrap">
+                <table class="clean-table">
+                  <thead>
+                    <tr>
+                      <th>Phase</th>
+                      <th>Baseline</th>
+                      <th>Recent</th>
+                      <th>Tolerance Band</th>
+                      <th>Drift</th>
+                      <th>Min / Max</th>
+                    </tr>
+                  </thead>
+                  <tbody id="detailPhasesBody">
+                    <tr><td colspan="6" class="muted">Loading process phases...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- Subtab: Live Signals & Runtime -->
+        <div id="asset-tab-telemetry" class="utab-panel">
+          <div class="stack-lg">
+            <div class="grid-2">
+              <section class="sheet">
+                <div class="sheet-head">
+                  <span class="sheet-head-title">Live Field Signals</span>
+                  <span id="detailSignalStatus" class="pill pill-neutral">PENDING</span>
+                </div>
+                <div class="sheet-body">
+                  <div id="detailSignalError" class="inline-alert danger hidden"></div>
+                  <div class="signal-group">
+                    <div class="signal-group-label">Actuators</div>
+                    <div id="detailActuators" class="signal-grid"></div>
+                  </div>
+                  <div class="signal-group">
+                    <div class="signal-group-label">Sensors</div>
+                    <div id="detailSensors" class="signal-grid"></div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="sheet">
+                <div class="sheet-head">
+                  <span class="sheet-head-title">Runtime Services</span>
+                  <span id="detailRuntimeStatus" class="pill pill-neutral">PENDING</span>
+                </div>
+                <div id="detailServices" class="sheet-body"></div>
+              </section>
+            </div>
+
+            <section class="sheet">
+              <div class="sheet-head">
+                <span class="sheet-head-title">Recent Transitions</span>
+                <span id="detailFreshness" class="sheet-head-legend mono">Waiting for samples</span>
+              </div>
+              <div class="table-wrap">
+                <table class="clean-table">
+                  <thead>
+                    <tr>
+                      <th>Cycle</th>
+                      <th>Phase</th>
+                      <th>Started (UTC)</th>
+                      <th>Duration</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="detailCyclesBody">
+                    <tr><td colspan="5" class="muted">Loading transitions...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- Subtab: Safety Interlocks -->
+        <div id="asset-tab-interlocks" class="utab-panel">
+          <section class="sheet">
+            <div class="sheet-head">
+              <span class="sheet-head-title">Deterministic Interlock Readiness</span>
+              <span class="sheet-head-legend mono">Re-Checked Live Prior to Any High-Risk Execution</span>
+            </div>
+            <div id="detailInterlocksBody" class="sheet-body interlock-list"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW 2: WORK ORDERS (MASTER-DETAIL) -->
+      <section id="view-work-orders" class="view" aria-labelledby="workOrdersHeading">
+        <header class="page-header">
+          <div class="page-header-copy">
+            <h1 id="workOrdersHeading">Work Orders</h1>
+            <p class="page-sub">AI pre-diagnoses, verified evidence, and maintenance lifecycle</p>
+          </div>
+          <div class="toolbar-controls">
+            <select id="ticketAssetFilter" class="select-input" aria-label="Filter work orders by asset">
+              <option value="ALL">All Assets</option>
+            </select>
+            <div class="segmented" id="ticketStatusFilter" role="group" aria-label="Filter work orders by status">
+              <button class="seg-btn active" data-filter="ALL" type="button">All</button>
+              <button class="seg-btn" data-filter="OPEN" type="button">Open</button>
+              <button class="seg-btn" data-filter="ACKNOWLEDGED" type="button">Acknowledged</button>
+              <button class="seg-btn" data-filter="CLOSED" type="button">Closed</button>
+            </div>
+          </div>
+        </header>
+
+        <div class="master-detail">
+          <section class="sheet master-pane" aria-label="Work Order Queue">
+            <div class="sheet-head">
+              <span class="sheet-head-title">Queue</span>
+              <span id="ticketsQueueCount" class="sheet-head-legend mono">0</span>
+            </div>
+            <div id="ticketsMasterList" class="master-list">
+              <div class="empty-pane">Loading work orders...</div>
+            </div>
+          </section>
+
+          <section class="sheet detail-pane" aria-label="Work Order Detail">
+            <div id="ticketDetailPane" class="detail-pane-inner">
+              <div class="empty-pane">Select a work order to review diagnosis, confidence, and actions.</div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW 3: HITL APPROVALS -->
+      <section id="view-approvals" class="view" aria-labelledby="approvalsHeading">
+        <header class="page-header">
+          <div class="page-header-copy">
+            <h1 id="approvalsHeading">Approvals</h1>
+            <p class="page-sub">Human-in-the-Loop authorization for high-risk control actions</p>
+          </div>
+          <div class="toolbar-controls">
+            <select id="approvalAssetFilter" class="select-input" aria-label="Filter approvals by asset">
+              <option value="ALL">All Assets</option>
+            </select>
+          </div>
+        </header>
+
+        <div class="stack-lg">
+          <section class="sheet">
+            <div class="sheet-head">
+              <span class="sheet-head-title">Pending Review</span>
+              <span class="sheet-head-legend mono">Live Gate Evaluated per Target Asset</span>
+            </div>
+            <div id="pendingApprovalsList" class="sheet-body stack-md"></div>
+          </section>
+
+          <section class="sheet">
+            <div class="sheet-head">
+              <span class="sheet-head-title">Resolved History</span>
+              <span class="sheet-head-legend mono">Audited Operator Decisions</span>
+            </div>
+            <div id="resolvedApprovalsList" class="sheet-body stack-md"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW 4: INCIDENTS (MASTER-DETAIL) -->
+      <section id="view-incidents" class="view" aria-labelledby="incidentsHeading">
+        <header class="page-header">
+          <div class="page-header-copy">
+            <h1 id="incidentsHeading">Incidents</h1>
+            <p class="page-sub">Automated diagnostic reports triggered by deterministic supervision</p>
+          </div>
+          <div class="toolbar-controls">
+            <select id="incidentAssetFilter" class="select-input" aria-label="Filter incidents by asset">
+              <option value="ALL">All Assets</option>
+            </select>
+            <span id="incidentsCountLabel" class="toolbar-count mono">0 reports</span>
+          </div>
+        </header>
+
+        <div class="master-detail">
+          <section class="sheet master-pane" aria-label="Incident Reports List">
+            <div class="sheet-head">
+              <span class="sheet-head-title">Reports</span>
+              <span class="sheet-head-legend mono">Newest First</span>
+            </div>
+            <div id="incidentsMasterList" class="master-list">
+              <div class="empty-pane">Loading incidents...</div>
+            </div>
+          </section>
+
+          <section class="sheet detail-pane" aria-label="Incident Diagnostic Document">
+            <div class="sheet-head incident-viewer-head">
+              <div>
+                <h2 id="incidentViewerTitle" class="viewer-heading">Incident Report</h2>
+                <p id="incidentViewerMeta" class="viewer-meta mono">No report selected</p>
+              </div>
+              <button id="incidentAssetLink" class="btn btn-sm btn-secondary hidden" type="button"></button>
+            </div>
+            <div class="sheet-body">
+              <div id="incidentViewerBody" class="md-body">
+                <p class="muted">Select an incident report to read the full diagnostic output.</p>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW 5: AUDIT LOG -->
+      <section id="view-audit" class="view" aria-labelledby="auditHeading">
+        <header class="page-header">
+          <div class="page-header-copy">
+            <h1 id="auditHeading">Audit Log</h1>
+            <p class="page-sub">Immutable ledger of proposed, blocked, and executed control actions</p>
+          </div>
+          <div class="toolbar-controls">
+            <select id="auditAssetFilter" class="select-input" aria-label="Filter audit log by asset">
+              <option value="ALL">All Assets</option>
+            </select>
+            <div class="segmented" id="auditDecisionFilter" role="group" aria-label="Filter audit log by decision">
+              <button class="seg-btn active" data-filter="ALL" type="button">All</button>
+              <button class="seg-btn" data-filter="EXECUTED" type="button">Executed</button>
+              <button class="seg-btn" data-filter="BLOCKED" type="button">Blocked</button>
+              <button class="seg-btn" data-filter="DENIED" type="button">Denied</button>
+              <button class="seg-btn" data-filter="PENDING" type="button">Pending</button>
+            </div>
+          </div>
+        </header>
+
+        <section class="sheet">
+          <div class="sheet-head">
+            <span class="sheet-head-title">Action Ledger</span>
+            <span id="auditCountLabel" class="sheet-head-legend mono">0 entries</span>
+          </div>
+          <div class="table-wrap">
+            <table class="clean-table">
+              <thead>
+                <tr>
+                  <th>Time (UTC)</th>
+                  <th>Asset</th>
+                  <th>Actor</th>
+                  <th>Action</th>
+                  <th>Decision</th>
+                  <th>Target</th>
+                  <th>Payload</th>
+                </tr>
+              </thead>
+              <tbody id="auditTableBody">
+                <tr><td colspan="7" class="muted">Loading audit history...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- Confirmation Modal for High-Risk Action Approval -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="confirmModalTitle">Confirm High-Risk Action</h2>
+        <button id="modalCloseBtn" class="icon-btn" type="button" aria-label="Close confirmation dialog">
+          <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square">
+            <path d="M5 5l10 10M15 5 5 15" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="modalDescription"></p>
+        <div class="modal-note">
+          A real-time safety interlock check runs immediately before execution. If the target asset is in an
+          unsafe operating state, the action will be blocked automatically and recorded in the audit ledger.
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="modalCancelBtn" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="modalConfirmBtn" class="btn btn-danger" type="button">Approve &amp; Execute</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

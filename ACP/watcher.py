@@ -39,10 +39,12 @@ from typing import Any
 # Permite rodar tanto `python ACP/watcher.py` quanto `python -m ACP.watcher`
 try:
     from ACP.actions import ActionContext
-    from ACP.agent import SYSTEM_PROMPT, build_client, run_agent_turn
+    from ACP.agent import build_client, build_system_prompt, run_agent_turn
+    from ACP.tools import DCN_ID
 except ImportError:
     from actions import ActionContext
-    from agent import SYSTEM_PROMPT, build_client, run_agent_turn
+    from agent import build_client, build_system_prompt, run_agent_turn
+    from tools import DCN_ID
 
 # ---------------------------------------------------------------------------
 # Configurações e limiares determinísticos (baseados na física + linha de base)
@@ -84,6 +86,9 @@ DEGRADATION_RAISE_FACTOR = 1.35  # > 6.75s -> ACTIVE
 DEGRADATION_CLEAR_FACTOR = 1.15  # <= 5.75s -> RESOLVED (histerese)
 DEGRADATION_ESCALATION_FACTOR = 1.30  # +30% pior que o alerta anterior -> ESCALATED
 ESCALATION_MIN_INTERVAL_SEC = 120.0   # Intervalo mínimo entre escalações
+# Guarda de frescor: ciclos anteriores a um restart (shutdown/partial_startup) ou
+# mais antigos que esta janela nunca devem disparar falso alarme na subida da planta.
+DEGRADATION_MAX_CYCLE_AGE_SEC = 600.0
 
 # Regra 3 — Telemetria congelada com histerese (Historian heartbeat = 10s):
 STALE_TELEMETRY_RAISE_SEC = 22.0  # > 22s sem nova linha -> ACTIVE
@@ -270,9 +275,13 @@ def evaluate_state_timeouts(conn: sqlite3.Connection, now_epoch: float) -> list[
                         f"no Ciclo #{row['cycle_id']} atingiu {elapsed:.1f} segundos aberto "
                         f"(limiar configurado: {threshold:.0f}s, início em {row['started_at']}).\n"
                         f"Verifique o estado ao vivo no OPC UA, os ciclos recentes no Historian, "
-                        f"a saúde do Docker Swarm, o histórico de incidentes e a lógica do PLC. "
+                        f"a saúde do Docker Swarm, o histórico de incidentes, as Work Orders "
+                        f"abertas (`get_open_work_orders`) e a lógica do PLC. "
                         f"Confirme se o travamento ainda persiste ou se já foi normalizado (evento "
-                        f"transitório) e apresente o diagnóstico técnico e recomendações."
+                        f"transitório), apresente o diagnóstico técnico e tome a decisão operacional "
+                        f"autônoma (abrir WO, enfileirar restart se houver falha confirmada de "
+                        f"container, ou justificar não abrir) registrando o resultado na seção "
+                        f"Decisão Operacional."
                     ),
                     allow_escalation=False,
                     off_delay_sec=STATE_TIMEOUT_OFF_DELAY_SEC,
@@ -296,34 +305,68 @@ def evaluate_state_timeouts(conn: sqlite3.Connection, now_epoch: float) -> list[
     return evaluations
 
 
-def evaluate_slow_degradation(conn: sqlite3.Connection) -> list[AlarmEvaluation]:
+def evaluate_slow_degradation(
+    conn: sqlite3.Connection,
+    now_epoch: float | None = None,
+) -> list[AlarmEvaluation]:
     """
     Regra 2: Avalia degradação sustentada em TODOS os estados de movimentação
-    usando a mediana dos últimos N ciclos concluídos (com histerese).
+    usando a mediana dos últimos N ciclos concluídos da sessão atual (com histerese).
+
+    Proteções contra falsos alarmes na subida da planta:
+      - Ignora ciclos anteriores ao último marcador de `shutdown` ou `partial_startup`
+        (fronteira de sessão no Historian).
+      - Ignora ciclos iniciados há mais de `DEGRADATION_MAX_CYCLE_AGE_SEC` segundos
+        (protege mesmo em encerramentos abruptos sem marcador de `shutdown`).
     """
+    ref_epoch = time.time() if now_epoch is None else now_epoch
     cols = {r[1] for r in conn.execute("PRAGMA table_info(state_cycles);").fetchall()}
+    has_reason = "close_reason" in cols
+    has_epoch = "started_epoch" in cols
     reason_filter = (
         "AND (close_reason IS NULL OR close_reason = 'transition')"
-        if "close_reason" in cols
+        if has_reason
         else ""
     )
+
+    session_start_id = 0
+    if has_reason:
+        boundary = conn.execute(
+            """
+            SELECT MAX(id)
+              FROM state_cycles
+             WHERE close_reason IN ('shutdown', 'partial_startup');
+            """
+        ).fetchone()
+        if boundary and boundary[0] is not None:
+            session_start_id = int(boundary[0])
+
+    min_started_epoch = ref_epoch - DEGRADATION_MAX_CYCLE_AGE_SEC
+    epoch_filter = "AND started_epoch >= ?" if has_epoch else ""
 
     raise_threshold = round(DEGRADATION_BASELINE_SEC * DEGRADATION_RAISE_FACTOR, 2)
     clear_threshold = round(DEGRADATION_BASELINE_SEC * DEGRADATION_CLEAR_FACTOR, 2)
     evaluations: list[AlarmEvaluation] = []
 
     for state in DEGRADATION_STATES:
+        params: list[Any] = [state, session_start_id]
+        if has_epoch:
+            params.append(min_started_epoch)
+        params.append(DEGRADATION_WINDOW)
+
         rows = conn.execute(
             f"""
             SELECT id, cycle_id, state_name, duration_sec
               FROM state_cycles
              WHERE state = ?
+               AND id > ?
                AND duration_sec IS NOT NULL
                {reason_filter}
+               {epoch_filter}
              ORDER BY id DESC
              LIMIT ?;
             """,
-            (state, DEGRADATION_WINDOW),
+            params,
         ).fetchall()
 
         if len(rows) < DEGRADATION_WINDOW:
@@ -352,8 +395,10 @@ def evaluate_slow_degradation(conn: sqlite3.Connection) -> list[AlarmEvaluation]
                     f"(durações: {durations} s; nominal ~{DEGRADATION_BASELINE_SEC:.1f}s).\n"
                     f"Consulte o Historian (incluindo estatísticas por estado e tempos "
                     f"individuais de atuadores), o estado ao vivo, incidentes recentes, "
-                    f"saúde do Docker e o código PLC para diagnosticar a causa raiz e "
-                    f"estimar o impacto no throughput."
+                    f"Work Orders abertas (`get_open_work_orders`), saúde do Docker e o "
+                    f"código PLC para diagnosticar a causa raiz, estimar o impacto no "
+                    f"throughput e tomar a decisão operacional autônoma (abrir WO ou "
+                    f"justificar por que não abrir) na seção Decisão Operacional."
                 ),
                 allow_escalation=True,
                 off_delay_sec=0.0,
@@ -389,8 +434,11 @@ def evaluate_stale_telemetry(conn: sqlite3.Connection, now_epoch: float) -> list
                 f"nova amostra nem heartbeat há {age_sec:.1f} segundos (última leitura em "
                 f"{row['ts']}).\n"
                 f"Verifique o estado ao vivo no OPC UA, a saúde/logs dos containers no "
-                f"Docker Swarm, os últimos ciclos no Historian e incidentes recentes para "
-                f"identificar em qual camada O-PAS ocorreu a interrupção."
+                f"Docker Swarm, os últimos ciclos no Historian, incidentes recentes e "
+                f"Work Orders abertas (`get_open_work_orders`) para identificar em qual "
+                f"camada O-PAS ocorreu a interrupção e tomar a decisão operacional autônoma "
+                f"(abrir WO e/ou enfileirar restart se houver falha confirmada de container, "
+                f"ou justificar não agir) na seção Decisão Operacional."
             ),
             allow_escalation=False,
             off_delay_sec=0.0,
@@ -405,6 +453,7 @@ def save_incident_report(
     transition: AlarmTransition,
     model: str,
     diagnosis: str,
+    dcn_id: str = DCN_ID,
 ) -> Path:
     """Salva o diagnóstico gerado pela LLM em ACP/incidents/<timestamp>_<tipo>.md."""
     ev = transition.evaluation
@@ -422,6 +471,7 @@ def save_incident_report(
 
     content = (
         f"# Incident Report — {ev.kind}\n\n"
+        f"- **Asset:** `{dcn_id}`\n"
         f"- **Timestamp:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"- **Alarm Channel:** `{ev.alarm_id}` ({event_label})\n"
         f"- **LLM Model:** `{model}`\n"
@@ -484,7 +534,7 @@ def run_watcher(dry_run: bool = False, verbose: bool = False) -> None:
             evaluations.extend(evaluate_state_timeouts(conn, now_epoch))
 
             if saw_fresh_telemetry:
-                evaluations.extend(evaluate_slow_degradation(conn))
+                evaluations.extend(evaluate_slow_degradation(conn, now_epoch))
         finally:
             conn.close()
 
@@ -529,15 +579,18 @@ def run_watcher(dry_run: bool = False, verbose: bool = False) -> None:
                 continue
 
             logging.info("Triggering AI Agent (%s) for root-cause diagnosis...", model)
-            # Cada incidente começa com uma conversa limpa (evita contaminar com incidentes antigos)
-            messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+            # Cada incidente começa com conversa limpa e System Prompt derivado do ActionContext
+            autonomous_ctx = ActionContext(mode="autonomous", actor="acp_watcher")
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": build_system_prompt(autonomous_ctx.mode)}
+            ]
             diagnosis = run_agent_turn(
                 client,
                 model,
                 messages,
                 prompt_to_send,
                 verbose=verbose,
-                action_context=ActionContext(mode="autonomous", actor="acp_watcher"),
+                action_context=autonomous_ctx,
             )
 
             report_path = save_incident_report(transition, model, diagnosis)
@@ -626,7 +679,58 @@ def _run_alarm_self_test() -> None:
         )
         print(f"  t={t:5.1f}s | elapsed={elapsed:5.1f}s -> {tr.action:<10} (PASS)")
 
-    print("\nAll 20 AlarmManager scenarios (hysteresis + off-delay + escalation) passed.")
+    print("\n3) Testing slow_degradation session-boundary & freshness guards:")
+    mem = sqlite3.connect(":memory:")
+    mem.row_factory = sqlite3.Row
+    mem.execute(
+        """
+        CREATE TABLE state_cycles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cycle_id INTEGER,
+            state INTEGER,
+            state_name TEXT,
+            started_epoch REAL,
+            duration_sec REAL,
+            close_reason TEXT
+        );
+        """
+    )
+    now = 10_000.0
+    # 3 ciclos degradados de uma sessão anterior (antes de shutdown/partial_startup)
+    for c in (1, 2, 3):
+        mem.execute(
+            "INSERT INTO state_cycles (cycle_id, state, state_name, started_epoch, duration_sec, close_reason) "
+            "VALUES (?, 1, 'PREPARING_TO_WELD', ?, 8.54, 'transition');",
+            (c, now - 4000 + c * 30),
+        )
+    mem.execute(
+        "INSERT INTO state_cycles (cycle_id, state, state_name, started_epoch, duration_sec, close_reason) "
+        "VALUES (3, 3, 'FINISHING_PROCESS', ?, 2.1, 'shutdown');",
+        (now - 3900,),
+    )
+    mem.execute(
+        "INSERT INTO state_cycles (cycle_id, state, state_name, started_epoch, duration_sec, close_reason) "
+        "VALUES (4, 0, 'WAITING_FOR_PIECE', ?, 11.0, 'partial_startup');",
+        (now - 5,),
+    )
+    # Na subida da nova sessão (0 ciclos concluídos após partial_startup) -> NÃO deve disparar!
+    ev_startup = evaluate_slow_degradation(mem, now_epoch=now)
+    assert ev_startup == [], f"Expected empty evaluation on clean startup, got {ev_startup}"
+    print("  clean startup after previous degraded session -> IGNORED    (PASS)")
+
+    # Após 3 ciclos degradados REAIS na sessão atual -> DEVE avaliar com mediana 8.54s
+    for idx, c in enumerate((4, 5, 6), start=1):
+        mem.execute(
+            "INSERT INTO state_cycles (cycle_id, state, state_name, started_epoch, duration_sec, close_reason) "
+            "VALUES (?, 1, 'PREPARING_TO_WELD', ?, 8.54, 'transition');",
+            (c, now + idx * 25),
+        )
+    ev_real = evaluate_slow_degradation(mem, now_epoch=now + 100)
+    assert len(ev_real) == 1 and ev_real[0].metric == 8.54, ev_real
+    print("  3 fresh degraded cycles in current session    -> DETECTED   (PASS)")
+    mem.close()
+
+    print("\nAll 22 AlarmManager & session-guard scenarios passed.")
 
 
 if __name__ == "__main__":

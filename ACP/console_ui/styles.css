@@ -2131,6 +2131,14 @@ a {
   align-items: center;
 }
 
+.incident-viewer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
 .viewer-heading {
   margin: 0;
   font-family: var(--font-display);

@@ -1440,6 +1440,7 @@ function renderIncidentsList(totalCount) {
 
   const listEl = document.getElementById("incidentsMasterList");
   const assetLinkBtn = document.getElementById("incidentAssetLink");
+  const chatLinkBtn = document.getElementById("incidentChatLink");
 
   if (!items.length) {
     state.selectedIncidentFile = null;
@@ -1447,6 +1448,7 @@ function renderIncidentsList(totalCount) {
     document.getElementById("incidentViewerTitle").textContent = "Incident Report";
     document.getElementById("incidentViewerMeta").textContent = "—";
     assetLinkBtn.classList.add("hidden");
+    chatLinkBtn.classList.add("hidden");
     document.getElementById("incidentViewerBody").innerHTML =
       `<p class="muted">Automated diagnostic reports will appear here when monitoring rules trigger.</p>`;
     return;
@@ -1487,11 +1489,13 @@ async function loadIncidentContent(filename) {
   });
 
   const assetLinkBtn = document.getElementById("incidentAssetLink");
+  const chatLinkBtn = document.getElementById("incidentChatLink");
   const res = await fetchJson(`/api/incidents/${encodeURIComponent(filename)}`);
   if (!res.ok) {
     document.getElementById("incidentViewerTitle").textContent = "Incident Report";
     document.getElementById("incidentViewerMeta").textContent = "Unavailable";
     assetLinkBtn.classList.add("hidden");
+    chatLinkBtn.classList.add("hidden");
     document.getElementById("incidentViewerBody").innerHTML =
       `<p class="muted">Unable to load report: ${esc(res.body?.detail || res.status)}</p>`;
     return;
@@ -1499,6 +1503,7 @@ async function loadIncidentContent(filename) {
 
   const meta = res.body.meta || {};
   const dcnId = meta.dcn_id || "";
+  const incidentId = meta.incident_id || filename;
   document.getElementById("incidentViewerTitle").textContent = humanizeSlug(meta.kind);
   document.getElementById("incidentViewerMeta").textContent =
     `${meta.timestamp || "—"} · ${meta.trigger || ""}`;
@@ -1509,6 +1514,14 @@ async function loadIncidentContent(filename) {
     assetLinkBtn.classList.remove("hidden");
   } else {
     assetLinkBtn.classList.add("hidden");
+  }
+
+  if (incidentId) {
+    chatLinkBtn.innerHTML = `<span>Ask AI Agent</span>${SVG_ARROW_RIGHT}`;
+    chatLinkBtn.dataset.incidentId = incidentId;
+    chatLinkBtn.classList.remove("hidden");
+  } else {
+    chatLinkBtn.classList.add("hidden");
   }
 
   document.getElementById("incidentViewerBody").innerHTML = renderMarkdown(res.body.content || "");
@@ -2166,6 +2179,13 @@ function init() {
   document.getElementById("incidentAssetLink").addEventListener("click", (ev) => {
     const dcnId = ev.currentTarget.dataset.dcnId;
     if (dcnId) openAssetDetail(dcnId);
+  });
+  document.getElementById("incidentChatLink").addEventListener("click", (ev) => {
+    const incidentId = ev.currentTarget.dataset.incidentId;
+    if (!incidentId) return;
+    switchView("ai-agent");
+    loadAiThreads();
+    openAiIncident(incidentId);
   });
 
   // Filtros de Audit Log

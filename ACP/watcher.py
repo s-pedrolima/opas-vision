@@ -39,11 +39,13 @@ from typing import Any
 # Permite rodar tanto `python ACP/watcher.py` quanto `python -m ACP.watcher`
 try:
     from ACP.actions import ActionContext
-    from ACP.agent import build_client, build_system_prompt, run_agent_turn
+    from ACP.agent import build_client
+    from ACP.agent_lg import run
     from ACP.tools import DCN_ID
 except ImportError:
     from actions import ActionContext
-    from agent import build_client, build_system_prompt, run_agent_turn
+    from agent import build_client
+    from agent_lg import run
     from tools import DCN_ID
 
 # ---------------------------------------------------------------------------
@@ -454,6 +456,7 @@ def save_incident_report(
     model: str,
     diagnosis: str,
     dcn_id: str = DCN_ID,
+    incident_id: str | None = None,
 ) -> Path:
     """Salva o diagnóstico gerado pela LLM em ACP/incidents/<timestamp>_<tipo>.md."""
     ev = transition.evaluation
@@ -472,6 +475,7 @@ def save_incident_report(
     content = (
         f"# Incident Report — {ev.kind}\n\n"
         f"- **Asset:** `{dcn_id}`\n"
+        f"- **Incident ID:** `{incident_id or '-'}`\n"
         f"- **Timestamp:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"- **Alarm Channel:** `{ev.alarm_id}` ({event_label})\n"
         f"- **LLM Model:** `{model}`\n"
@@ -522,6 +526,7 @@ def run_watcher(dry_run: bool = False, verbose: bool = False) -> None:
 
         try:
             now_epoch = time.time()
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
             latest = conn.execute("SELECT MAX(ts_epoch) FROM telemetry;").fetchone()[0]
             if latest is not None and (now_epoch - float(latest)) <= STALE_TELEMETRY_RAISE_SEC:
@@ -580,20 +585,20 @@ def run_watcher(dry_run: bool = False, verbose: bool = False) -> None:
 
             logging.info("Triggering AI Agent (%s) for root-cause diagnosis...", model)
             # Cada incidente começa com conversa limpa e System Prompt derivado do ActionContext
+            incident_id = f"incident-{stamp}-{ev.alarm_id.replace(':', '-')}"
             autonomous_ctx = ActionContext(mode="autonomous", actor="acp_watcher")
-            messages: list[dict[str, Any]] = [
-                {"role": "system", "content": build_system_prompt(autonomous_ctx.mode)}
-            ]
-            diagnosis = run_agent_turn(
-                client,
-                model,
-                messages,
+            diagnosis = run(
                 prompt_to_send,
+                mode="autonomous",
+                actor="acp_watcher",
+                thread_id=incident_id,
+                source="watcher",
+                visible_in_console=False,
+                incident_id=incident_id,
                 verbose=verbose,
-                action_context=autonomous_ctx,
             )
 
-            report_path = save_incident_report(transition, model, diagnosis)
+            report_path = save_incident_report(transition, model, diagnosis, incident_id=incident_id)
             print(f"\n{'=' * 72}")
             print(f"AUTONOMOUS DIAGNOSIS ({ev.kind} — {transition.action})")
             print("=" * 72)

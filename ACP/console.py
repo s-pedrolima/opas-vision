@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -55,6 +56,15 @@ try:
         restart_dcn_service,
         update_work_order_status,
     )
+    from ACP.agent_lg import (
+        CHECKPOINT_DB_PATH,
+        _connect_chat_db,
+        _upsert_thread_metadata,
+        get_thread,
+        list_visible_threads,
+        run_detailed,
+        seed_incident_thread_if_needed,
+    )
     from ACP.tools import (
         DCN_ID,
         INCIDENTS_DIR,
@@ -75,6 +85,15 @@ except ImportError:
         resolve_pending_approval,
         restart_dcn_service,
         update_work_order_status,
+    )
+    from agent_lg import (
+        CHECKPOINT_DB_PATH,
+        _connect_chat_db,
+        _upsert_thread_metadata,
+        get_thread,
+        list_visible_threads,
+        run_detailed,
+        seed_incident_thread_if_needed,
     )
     from tools import (
         DCN_ID,
@@ -324,11 +343,19 @@ def create_app(
     ctx: ActionContext | None = None,
     incidents_dir: Path = INCIDENTS_DIR,
     fleet_adapters: list[DCNAssetAdapter] | None = None,
+    chat_db_path: Path | None = None,
+    chat_runner: Callable | None = None,
 ) -> FastAPI:
-    """Cria a instância FastAPI da ACP Management Console."""
+    """Cria a instância FastAPI da ACP Management Console.
+
+    `chat_db_path` sobrescreve o caminho do SQLite de threads do chat
+    (padrão: `ACP/agent_memory.sqlite`). `chat_runner` permite injetar um
+    executador de turno substituto (ex.: fake sem LLM) para testes.
+    """
     active_ctx = ctx or ActionContext(mode="interactive", actor="acp_console")
     adapters = fleet_adapters if fleet_adapters is not None else default_fleet_adapters()
     adapter_by_id = {a.dcn_id: a for a in adapters}
+    chat_db = chat_db_path or CHECKPOINT_DB_PATH
 
     app = FastAPI(
         title="Vision ACP — Operations Console",
@@ -527,6 +554,158 @@ def create_app(
             "content": target.read_text(encoding="utf-8", errors="replace"),
         }
 
+    # ---------------------------------------------------------------------------
+    # Chat interativo (aba AI Agent) — LangGraph + persistência de threads
+    # ---------------------------------------------------------------------------
+    class ChatMessageRequest(BaseModel):
+        message: str = Field(..., min_length=1, description="Texto da mensagem do operador")
+        thread_id: str | None = Field(default=None, description="Thread para retomada de conversa")
+        incident_id: str | None = Field(default=None, description="Incidente (novo chat ou retomada vinculada)")
+        operator: str = Field(default="acp_console_operator", max_length=80)
+
+    def _resolve_incident_file(incident_id: str) -> tuple[Path | None, dict[str, Any] | None]:
+        """Localiza o relatório `.md` do incidente por Incident ID ou fallback por stem/filename."""
+        if not incidents_dir.exists():
+            return None, None
+        # 1. correspondência exata pelo cabeçalho **Incident ID:**
+        for path in sorted(incidents_dir.glob("*.md")):
+            meta = _parse_incident_markdown(path)
+            if meta.get("incident_id") == incident_id:
+                return path, meta
+        # 2. fallback por stem do arquivo (incident-<stem> ou stem bruto)
+        stem = incident_id[len("incident-"):] if incident_id.startswith("incident-") else incident_id
+        for path in sorted(incidents_dir.glob("*.md")):
+            if path.stem == stem:
+                return path, _parse_incident_markdown(path)
+        # 3. nome de arquivo direto
+        direct = incidents_dir / f"{incident_id}.md"
+        if direct.exists():
+            return direct, _parse_incident_markdown(direct)
+        return None, None
+
+    def _thread_meta(thread_id: str) -> dict[str, Any] | None:
+        with _connect_chat_db(chat_db) as conn:
+            row = conn.execute("SELECT * FROM chat_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    @app.get("/api/chat/threads")
+    async def api_list_chat_threads() -> dict[str, Any]:
+        items = list_visible_threads(chat_db)
+        return {"count": len(items), "items": items}
+
+    @app.get("/api/chat/threads/{thread_id}")
+    async def api_get_chat_thread(thread_id: str) -> dict[str, Any]:
+        data = get_thread(thread_id, chat_db)
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"Thread '{thread_id}' not found.")
+        return data
+
+    @app.get("/api/chat/incidents/{incident_id}")
+    async def api_get_chat_incident(incident_id: str) -> dict[str, Any]:
+        incident_file, incident_meta = _resolve_incident_file(incident_id)
+        if incident_file is None:
+            raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
+        # NÃO marca visible_in_console = 1 apenas por ler o incidente.
+        data = get_thread(incident_id, chat_db)
+        visible_in_console = 0
+        if data is not None:
+            visible_in_console = int(data["thread"].get("visible_in_console") or 0)
+            messages = data["messages"]
+            seeded_from_markdown = False
+        else:
+            seeded_from_markdown = True
+            # Preview: conteúdo do .md como primeira mensagem (não se semeia ainda)
+            messages = [
+                {
+                    "role": "user",
+                    "content": incident_file.read_text(encoding="utf-8", errors="replace"),
+                }
+            ]
+        return {
+            "thread_id": incident_id,
+            "incident_id": incident_id,
+            "incident_file": incident_file.name,
+            "incident_meta": incident_meta,
+            "seeded_from_markdown": seeded_from_markdown,
+            "visible_in_console": bool(visible_in_console),
+            "messages": messages,
+        }
+
+    @app.post("/api/chat/messages")
+    async def api_post_chat_message(body: ChatMessageRequest) -> dict[str, Any]:
+        if not body.message or not body.message.strip():
+            raise HTTPException(status_code=400, detail="message nao pode estar vazio.")
+        message = body.message.strip()
+        operator = body.operator or "acp_console_operator"
+
+        runner = chat_runner if chat_runner is not None else run_detailed
+
+        title: str | None = None
+        inc_id: str | None = None
+        inc_file_path: Path | None = None
+        seed_content: str | None = None
+
+        if body.incident_id:
+            incident_file, incident_meta = _resolve_incident_file(body.incident_id)
+            if incident_file is None:
+                raise HTTPException(status_code=404, detail=f"Incident '{body.incident_id}' not found.")
+            thread_id = body.incident_id
+            inc_id = body.incident_id
+            inc_file_path = incident_file
+            title = message[:60]
+            # Semeia incidentes legados sem checkpoint (contexto do .md antes da mensagem do usuário)
+            seed = seed_incident_thread_if_needed(
+                thread_id, body.incident_id, incident_file, db_path=chat_db
+            )
+            seed_content = seed["content"] if seed else None
+        elif body.thread_id:
+            thread_id = body.thread_id
+        else:
+            thread_id = f"session-{uuid.uuid4().hex[:12]}"
+            title = message[:60]
+
+        result = runner(
+            message,
+            thread_id=thread_id,
+            mode="interactive",
+            actor=operator,
+            source="console",
+            visible_in_console=True,
+            incident_id=inc_id,
+            incident_file=inc_file_path,
+            title=title,
+            seed_content=seed_content,
+        )
+
+        # Garante metadados da thread visiveis no console: o run_detailed grava
+        # quando eh o runner real; um runner substituto (testes sem LLM) nao grava.
+        with _connect_chat_db(chat_db) as conn:
+            _upsert_thread_metadata(
+                conn,
+                thread_id,
+                title=title,
+                source="console",
+                incident_id=inc_id,
+                incident_file=str(inc_file_path) if inc_file_path else None,
+                visible_in_console=True,
+                message_count=len(result.get("messages", []) or []),
+            )
+
+        thread = _thread_meta(result["thread_id"]) or {}
+        return {
+            "thread_id": result["thread_id"],
+            "thread": {
+                "thread_id": result["thread_id"],
+                "title": thread.get("title"),
+                "source": thread.get("source"),
+                "incident_id": thread.get("incident_id"),
+                "visible_in_console": int(thread.get("visible_in_console") or 0),
+            },
+            "reply": result["reply"],
+            "tool_calls": result["tool_calls"],
+            "messages": result["messages"],
+        }
+
     return app
 
 
@@ -557,6 +736,8 @@ def _http_request(
 
 
 def _run_api_self_test() -> None:
+    import sqlite3
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         test_ctx = ActionContext(
@@ -568,6 +749,7 @@ def _run_api_self_test() -> None:
         )
         inc_dir = tmp_dir / "incidents"
         inc_dir.mkdir(parents=True, exist_ok=True)
+        # Incidente LEGADO (sem cabeçalho **Incident ID:**) -> incident_id derivado do stem
         (inc_dir / "20261126_120000_slow_degradation.md").write_text(
             "# Incident Report — slow_degradation\n\n"
             "- **Timestamp:** 2026-11-26 12:00:00\n"
@@ -575,6 +757,56 @@ def _run_api_self_test() -> None:
             "---\n\n### Summary\nBase_Up actuator degraded by +70%.\n",
             encoding="utf-8",
         )
+        # Incidente NOVO com cabeçalho **Incident ID:** (formato do watcher)
+        (inc_dir / "20261215_010530_slow_degradation-state_1.md").write_text(
+            "# Incident Report — slow_degradation\n\n"
+            "- **Asset:** `DCN-WS`\n"
+            "- **Incident ID:** incident-20261215_010530-slow_degradation-state_1\n"
+            "- **Timestamp:** 2026-12-15 01:05:30\n"
+            "- **Deterministic Trigger:** State 1 median 8.54s\n\n"
+            "---\n\n### Summary\nShield_Down stroke degradado.\n",
+            encoding="utf-8",
+        )
+        chat_db = tmp_dir / "chat.sqlite"
+        runner_calls: list[dict[str, Any]] = []
+
+        def fake_runner(
+            message: str,
+            *,
+            thread_id: str | None = None,
+            mode: str = "interactive",
+            actor: str = "acp_agent",
+            source: str | None = None,
+            visible_in_console: bool | None = None,
+            incident_id: str | None = None,
+            incident_file: str | Path | None = None,
+            title: str | None = None,
+            seed_content: str | None = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            runner_calls.append(
+                {
+                    "message": message,
+                    "thread_id": thread_id,
+                    "mode": mode,
+                    "actor": actor,
+                    "source": source,
+                    "visible_in_console": visible_in_console,
+                    "incident_id": incident_id,
+                    "incident_file": str(incident_file) if incident_file else None,
+                    "title": title,
+                    "seed_content": seed_content,
+                }
+            )
+            return {
+                "thread_id": thread_id,
+                "reply": f"ECO[{actor}]: {message}",
+                "tool_calls": [],
+                "messages": [
+                    {"role": "user", "content": message},
+                    {"role": "assistant", "content": f"ECO[{actor}]: {message}"},
+                ],
+            }
 
         # Semeia 1 ticket e 1 aprovação pendente usando o motor real (`ACP/actions.py`)
         ticket = create_maintenance_ticket(
@@ -643,7 +875,13 @@ def _run_api_self_test() -> None:
             docker_exec_fn=fake_exec,
         )
 
-        app = create_app(ctx=test_ctx, incidents_dir=inc_dir, fleet_adapters=[test_adapter])
+        app = create_app(
+            ctx=test_ctx,
+            incidents_dir=inc_dir,
+            fleet_adapters=[test_adapter],
+            chat_db_path=chat_db,
+            chat_runner=fake_runner,
+        )
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.bind(("127.0.0.1", 0))
@@ -665,21 +903,21 @@ def _run_api_self_test() -> None:
             # 1. Página HTML principal
             code, html = _http_request(base_url, "GET", "/")
             assert code == 200 and "Vision ACP" in html, (code, len(str(html)))
-            print("  [1/8] GET / serves multi-DCN Console UI                        (PASS)")
+            print("  [1/14] GET / serves multi-DCN Console UI                        (PASS)")
 
             # 2. Fleet overview (contrato universal)
             code, fleet = _http_request(base_url, "GET", "/api/fleet")
             assert code == 200 and fleet["summary"]["total_assets"] == 1, fleet
             assert fleet["assets"][0]["health"] == "DEGRADED", fleet["assets"][0]
             assert fleet["interlocks_by_asset"][DCN_ID][0]["passed"] is False, fleet["interlocks_by_asset"]
-            print("  [2/8] GET /api/fleet returns universal asset summary           (PASS)")
+            print("  [2/14] GET /api/fleet returns universal asset summary           (PASS)")
 
             # 3. Asset detail + 404 para ativo inexistente
             code, detail = _http_request(base_url, "GET", f"/api/assets/{DCN_ID}")
             assert code == 200 and len(detail["subsystems"]) == 1, detail
             code_404, _ = _http_request(base_url, "GET", "/api/assets/DCN-UNKNOWN")
             assert code_404 == 404, code_404
-            print("  [3/8] GET /api/assets/{dcn_id} returns drill-down + 404 guard  (PASS)")
+            print("  [3/14] GET /api/assets/{dcn_id} returns drill-down + 404 guard  (PASS)")
 
             # 4. Work order lifecycle PATCH + filtro por dcn_id
             code, upd = _http_request(
@@ -689,7 +927,7 @@ def _run_api_self_test() -> None:
             assert code == 200 and upd["new_status"] == "ACKNOWLEDGED", (code, upd)
             code, wo_filt = _http_request(base_url, "GET", f"/api/work-orders?dcn_id={DCN_ID}")
             assert code == 200 and wo_filt["count"] == 1, wo_filt
-            print("  [4/8] PATCH /api/work-orders/{id} + dcn_id filtering           (PASS)")
+            print("  [4/14] PATCH /api/work-orders/{id} + dcn_id filtering           (PASS)")
 
             # 5. HITL Approve bloqueado em tempo real durante WELDING (HTTP 409)
             code, blocked = _http_request(
@@ -697,7 +935,7 @@ def _run_api_self_test() -> None:
                 {"decision": "APPROVE", "operator": "pedro"},
             )
             assert code == 409 and blocked["status"] == "BLOCKED_BY_INTERLOCK_RECHECK", (code, blocked)
-            print("  [5/8] POST /api/approvals/{id}/decision blocks during WELDING  (PASS)")
+            print("  [5/14] POST /api/approvals/{id}/decision blocks during WELDING  (PASS)")
 
             # 6. Máquina volta a WAITING_FOR_PIECE -> Approve agora executa (HTTP 200)
             live_state_holder["state"] = {
@@ -713,26 +951,121 @@ def _run_api_self_test() -> None:
                 {"decision": "APPROVE", "operator": "pedro", "note": "Cycle completed"},
             )
             assert code == 200 and executed["status"] == "EXECUTED", (code, executed)
-            print("  [6/8] POST /api/approvals/{id}/decision executes in safe state (PASS)")
+            print("  [6/14] POST /api/approvals/{id}/decision executes in safe state (PASS)")
 
             # 7. Incidentes + proteção contra path traversal
             code, inc_list = _http_request(base_url, "GET", "/api/incidents")
-            assert code == 200 and inc_list["total_incidents_stored"] == 1, inc_list
+            assert code == 200 and inc_list["total_incidents_stored"] == 2, inc_list
             code, inc_doc = _http_request(base_url, "GET", "/api/incidents/20261126_120000_slow_degradation.md")
             assert code == 200 and "Base_Up actuator degraded" in inc_doc["content"], inc_doc
             code, _ = _http_request(base_url, "GET", "/api/incidents/..%2Factions.py")
             assert code in (400, 404), code
-            print("  [7/8] GET /api/incidents + path traversal guard                (PASS)")
+            print("  [7/14] GET /api/incidents + path traversal guard                (PASS)")
 
             # 8. Trilha de auditoria completa + filtro por dcn_id
             code, audit = _http_request(base_url, "GET", f"/api/audit?limit=20&dcn_id={DCN_ID}")
             assert code == 200 and audit["count"] == 5, (code, audit)
-            print("  [8/8] GET /api/audit returns complete filtered history         (PASS)")
+            print("  [8/14] GET /api/audit returns complete filtered history         (PASS)")
+
+            # --- Chat interativo (aba AI Agent) sem LLM real ---
+
+            # 9. Listagem de threads vazia no início
+            code, threads = _http_request(base_url, "GET", "/api/chat/threads")
+            assert code == 200 and threads["count"] == 0 and threads["items"] == [], threads
+            print("  [9/14] GET /api/chat/threads vazio inicialmente                  (PASS)")
+
+            # 10. Novo chat sem thread_id/incident_id -> session-<12hex>, visível
+            code, posted = _http_request(
+                base_url, "POST", "/api/chat/messages",
+                {"message": "Qual o estado da Base_Up agora?", "operator": "pedro"},
+            )
+            assert code == 200, (code, posted)
+            assert posted["thread_id"].startswith("session-"), posted
+            assert len(posted["thread_id"]) == len("session-") + 12, posted
+            assert posted["reply"] == "ECO[pedro]: Qual o estado da Base_Up agora?", posted
+            assert posted["thread"]["visible_in_console"] == 1, posted
+            assert posted["thread"]["title"] == "Qual o estado da Base_Up agora?", posted
+            assert posted["thread"]["source"] == "console", posted
+            assert posted["thread"]["incident_id"] is None, posted
+            session_thread_id = posted["thread_id"]
+            assert len(runner_calls) == 1 and runner_calls[0]["visible_in_console"] is True
+            assert runner_calls[0]["actor"] == "pedro", runner_calls
+            assert runner_calls[0]["seed_content"] is None
+            print("  [10/14] POST /api/chat/messages cria nova thread visível       (PASS)")
+
+            # 11. Thread aparece na listagem visível
+            code, threads = _http_request(base_url, "GET", "/api/chat/threads")
+            assert code == 200 and threads["count"] == 1, threads
+            assert threads["items"][0]["thread_id"] == session_thread_id, threads
+            assert threads["items"][0]["visible_in_console"] == 1, threads
+            print("  [11/14] GET /api/chat/threads lista threads visíveis             (PASS)")
+
+            # 12. Retomada de thread existente garante visible_in_console = 1
+            code, posted2 = _http_request(
+                base_url, "POST", "/api/chat/messages",
+                {"message": "E o ciclo de soldagem?", "thread_id": session_thread_id, "operator": "pedro"},
+            )
+            assert code == 200 and posted2["thread_id"] == session_thread_id, (code, posted2)
+            assert posted2["thread"]["visible_in_console"] == 1, posted2
+            assert runner_calls[-1]["thread_id"] == session_thread_id
+            print("  [12/14] POST /api/chat/messages retoma thread existente          (PASS)")
+
+            # 13. Thread do watcher (source=watcher, visible=0) fica oculta até o console nela
+            now_iso = _now_utc_iso()
+            with _connect_chat_db(chat_db) as conn:
+                conn.execute(
+                    "INSERT INTO chat_threads "
+                    "(thread_id, title, source, incident_id, incident_file, visible_in_console, message_count, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("watcher-thread-1", "Alarme watcher oculto", "watcher", "incident-watcher-1", None, 0, 0, now_iso, now_iso),
+                )
+                conn.commit()
+            code, threads = _http_request(base_url, "GET", "/api/chat/threads")
+            assert code == 200 and threads["count"] == 1, threads  # watcher continua oculto
+            code, posted3 = _http_request(
+                base_url, "POST", "/api/chat/messages",
+                {"message": "Sobre esse alarme do watcher...", "thread_id": "watcher-thread-1", "operator": "ana"},
+            )
+            assert code == 200 and posted3["thread"]["visible_in_console"] == 1, (code, posted3)
+            code, threads = _http_request(base_url, "GET", "/api/chat/threads")
+            assert code == 200 and threads["count"] == 2, threads  # agora visível
+            assert posted3["reply"] == "ECO[ana]: Sobre esse alarme do watcher...", posted3
+            print("  [13/14] Thread watcher oculta ate mensagem do console (PASS)")
+
+            # 14. Incidente legado semeado via .md (seeded_from_markdown) e depois visível
+            legacy_id = "incident-20261126_120000_slow_degradation"
+            code, inc = _http_request(base_url, "GET", f"/api/chat/incidents/{legacy_id}")
+            assert code == 200, (code, inc)
+            assert inc["thread_id"] == legacy_id and inc["incident_id"] == legacy_id, inc
+            assert inc["incident_meta"]["kind"] == "slow_degradation", inc
+            assert inc["seeded_from_markdown"] is True, inc
+            assert inc["visible_in_console"] is False, inc
+            assert "Base_Up actuator degraded" in inc["messages"][0]["content"], inc
+
+            code, posted4 = _http_request(
+                base_url, "POST", "/api/chat/messages",
+                {"message": "Analise esse incidente legado", "incident_id": legacy_id, "operator": "pedro"},
+            )
+            assert code == 200, (code, posted4)
+            assert posted4["thread_id"] == legacy_id, posted4
+            assert posted4["thread"]["visible_in_console"] == 1, posted4
+            last_call = runner_calls[-1]
+            assert last_call["visible_in_console"] is True, last_call
+            assert last_call["incident_id"] == legacy_id, last_call
+            assert last_call["seed_content"] is not None and "Base_Up" in last_call["seed_content"], last_call
+
+            # Agora o incidente ja teve mensagem do console: nao e mais apenas preview do markdown
+            code, inc2 = _http_request(base_url, "GET", f"/api/chat/incidents/{legacy_id}")
+            assert code == 200 and inc2["seeded_from_markdown"] is False, (code, inc2)
+            assert inc2["visible_in_console"] is True, inc2
+            assert inc2["incident_id"] == legacy_id, inc2
+            print("  [14/14] Incidente legado semeado via .md + visivel apos chat   (PASS)")
+
         finally:
             server.should_exit = True
             thread.join(timeout=3)
 
-    print("\nAll 8 ACP Management Console API checks passed.")
+    print("\nAll 14 ACP Management Console API checks passed.")
 
 
 app = create_app()

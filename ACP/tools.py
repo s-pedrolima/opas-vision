@@ -628,6 +628,11 @@ def _parse_incident_markdown(path: Path) -> dict[str, Any]:
         text,
         re.MULTILINE,
     )
+    incident_id_match = re.search(
+        r"\*\*Incident ID:\*\*\s*(.+?)\s*$",
+        text,
+        re.MULTILINE,
+    )
 
     # Tenta capturar a seção "### Resumo"/"### Summary"; senão usa o início do corpo
     summary_text = ""
@@ -656,6 +661,11 @@ def _parse_incident_markdown(path: Path) -> dict[str, Any]:
         "kind": kind_match.group(1).strip() if kind_match else "unknown",
         "timestamp": ts_match.group(1).strip() if ts_match else "unknown",
         "trigger": trigger_match.group(1).strip() if trigger_match else "unknown",
+        "incident_id": (
+            incident_id_match.group(1).strip()
+            if incident_id_match
+            else f"incident-{path.stem}"
+        ),
         "summary": summary_text,
     }
 

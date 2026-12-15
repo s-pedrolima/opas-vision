@@ -11,12 +11,20 @@ O que o LangGraph adiciona aqui:
   - Checkpointer (memória persistente): estado da conversa sobrevive a reinícios
   - Interrupt (human-in-the-loop): pausa antes de actions de alto risco (restart)
   - Time-travel / replay: inspecionar e refazer passos de um diagnóstico
+
+Persistência de threads (ABA - AI Agent):
+  - Tabela `chat_threads` no mesmo SQLite (`ACP/agent_memory.sqlite`,
+    configurável via `db_path`), WAL mode + busy_timeout=5000.
+  - Threads do watcher: `source="watcher"`, `visible_in_console=0` (ocultas no
+    histórico do console até o console enviar uma mensagem nelas).
 """
 
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -38,7 +46,7 @@ try:
         set_action_context,
     )
     from ACP.tools import TOOL_SCHEMAS, execute_tool
-except ImportError:  # execução direta `python ACP/langgraph_agent.py`
+except ImportError:  # execução direta `python ACP/agent_lg.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from agent import build_client, build_system_prompt, MAX_AGENT_STEPS
     from actions import (
@@ -52,8 +60,36 @@ except ImportError:  # execução direta `python ACP/langgraph_agent.py`
 ALL_TOOL_SCHEMAS = [*TOOL_SCHEMAS, *ACTION_TOOL_SCHEMAS]
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
 CHECKPOINT_DB_PATH = PROJECT_ROOT / "ACP" / "agent_memory.sqlite"
+
+CHAT_THREADS_SQL = """
+CREATE TABLE IF NOT EXISTS chat_threads (
+    thread_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    source TEXT NOT NULL,
+    incident_id TEXT,
+    incident_file TEXT,
+    visible_in_console INTEGER NOT NULL DEFAULT 0,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _connect_chat_db(db_path: str | Path = CHECKPOINT_DB_PATH) -> sqlite3.Connection:
+    """Abre (criando se necessário) o SQLite de threads em WAL + busy_timeout."""
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute(CHAT_THREADS_SQL)
+    conn.row_factory = sqlite3.Row
+    conn.commit()
+    return conn
 
 
 class AgentState(TypedDict):
@@ -82,17 +118,34 @@ def _dispatch(name: str, arguments: dict[str, Any] | None) -> str:
 def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     Converte mensagens (dicts ou objetos de mensagem do LangGraph/LangChain)
-    para dicts puros compatíveis com a API OpenAI-compatible (role + content).
+    para dicts puros compatíveis com a API OpenAI-compatible.
+
+    Preserva `tool_calls` (assistant) e `tool_call_id` (tool) para que
+    retomadas multi-turno com tool calls funcionem sem erro, e mapeia corretamente
+    papéis LangChain (`human`->`user`, `ai`->`assistant`, `tool`->`tool`,
+    `system`->`system`).
     """
+    role_map = {"human": "user", "ai": "assistant", "tool": "tool", "system": "system"}
     out: list[dict[str, Any]] = []
     for m in messages:
         if isinstance(m, dict):
             role = m.get("role", "user")
-            content = m.get("content") or ""
+            content = m.get("content")
+            tool_calls = m.get("tool_calls")
+            tool_call_id = m.get("tool_call_id")
         else:
-            role = getattr(m, "role", "user")
-            content = getattr(m, "content", "") or ""
-        out.append({"role": role, "content": content})
+            # Objetos LangChain (HumanMessage, AIMessage, ToolMessage, SystemMessage)
+            role = getattr(m, "role", None) or getattr(m, "type", "user")
+            content = getattr(m, "content", "")
+            tool_calls = getattr(m, "tool_calls", None)
+            tool_call_id = getattr(m, "tool_call_id", None)
+        role = role_map.get(str(role), str(role))
+        entry: dict[str, Any] = {"role": role, "content": content if content is not None else ""}
+        if tool_calls:
+            entry["tool_calls"] = tool_calls
+        if tool_call_id:
+            entry["tool_call_id"] = tool_call_id
+        out.append(entry)
     return out
 
 
@@ -105,21 +158,17 @@ def _get_tool_calls(message: dict[str, Any] | Any) -> list[Any]:
 
 def _tc_id(tc: Any) -> str:
     if isinstance(tc, dict):
-        # Formato OpenAI: {"id": "...", "function": {...}}
         if tc.get("id"):
             return tc["id"]
-        # Formato LangChain AIMessage: {"id": "...", "name": "...", "args": {...}}
         return tc.get("id", "")
     return getattr(tc, "id", "")
 
 
 def _tc_name(tc: Any) -> str:
     if isinstance(tc, dict):
-        # Formato OpenAI
         fn = tc.get("function", {})
         if fn.get("name"):
             return fn["name"]
-        # Formato LangChain AIMessage
         return tc.get("name", "")
     fn = getattr(tc, "function", None)
     if fn and getattr(fn, "name", None):
@@ -129,11 +178,9 @@ def _tc_name(tc: Any) -> str:
 
 def _tc_args(tc: Any) -> str:
     if isinstance(tc, dict):
-        # Formato OpenAI
         fn = tc.get("function", {})
         if fn.get("arguments"):
             return fn["arguments"]
-        # Formato LangChain AIMessage
         args = tc.get("args")
         if args is not None:
             return json.dumps(args, ensure_ascii=False) if not isinstance(args, str) else args
@@ -240,6 +287,7 @@ def _build_initial_state(
     verbose: bool,
     model: str,
     existing_values: dict[str, Any] | None,
+    seed_content: str | None = None,
 ) -> AgentState:
     """
     Monta o estado inicial do grafo.
@@ -247,6 +295,10 @@ def _build_initial_state(
     Se já existe estado salvo para o `thread_id` (retomada de conversa), não
     re-injeta o `system_prompt` nem reseta o `step` — apenas acrescenta a nova
     mensagem do usuário ao histórico recuperado.
+
+    Para incidentes legados sem checkpoint (`seed_content`), injeta o system
+    prompt + o conteúdo do relatório `.md` como contexto inicial antes da
+    mensagem do usuário.
     """
     if existing_values and existing_values.get("messages"):
         return {
@@ -257,15 +309,228 @@ def _build_initial_state(
             "model": model,
         }
 
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    if seed_content:
+        messages.append(
+            {
+                "role": "system",
+                "content": (
+                    "### Contexto inicial — incidente (memória episódica, "
+                    "relatório salvo em Markdown):\n\n"
+                    f"{seed_content}"
+                ),
+            }
+        )
+    messages.append({"role": "user", "content": user_input})
+
     return {
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_input},
-        ],
+        "messages": messages,
         "step": 0,
         "action_context": ctx,
         "verbose": verbose,
         "model": model,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Metadados de thread (tabela chat_threads) e leitura de checkpoints
+# ---------------------------------------------------------------------------
+def _checkpoint_exists(db_path: str | Path, thread_id: str) -> bool:
+    try:
+        with SqliteSaver.from_conn_string(str(db_path)) as saver:
+            return saver.get({"configurable": {"thread_id": thread_id}}) is not None
+    except Exception:
+        return False
+
+
+def _load_checkpoint_messages(db_path: str | Path, thread_id: str) -> list[dict[str, Any]]:
+    """Lê as mensagens salvas no checkpointer do LangGraph para um thread_id."""
+    try:
+        with SqliteSaver.from_conn_string(str(db_path)) as saver:
+            cp = saver.get({"configurable": {"thread_id": thread_id}})
+            if cp is None:
+                return []
+            return list(cp.get("channel_values", {}).get("messages", []) or [])
+    except Exception:
+        return []
+
+
+def _upsert_thread_metadata(
+    conn: sqlite3.Connection,
+    thread_id: str,
+    *,
+    title: str,
+    source: str,
+    incident_id: str | None = None,
+    incident_file: str | None = None,
+    visible_in_console: bool | None = None,
+    message_count: int | None = None,
+    touch_updated_at: bool = True,
+) -> None:
+    """Insere ou atualiza a linha de metadados de uma thread em chat_threads."""
+    now = _iso_now()
+    row = conn.execute("SELECT thread_id FROM chat_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+    if row is None:
+        conn.execute(
+            """
+            INSERT INTO chat_threads
+                (thread_id, title, source, incident_id, incident_file,
+                 visible_in_console, message_count, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                thread_id,
+                title,
+                source,
+                incident_id,
+                incident_file,
+                1 if visible_in_console else 0,
+                message_count or 0,
+                now,
+                now,
+            ),
+        )
+    else:
+        sets: list[str] = []
+        params: list[Any] = []
+        if title is not None:
+            sets.append("title = ?")
+            params.append(title)
+        if source is not None:
+            sets.append("source = ?")
+            params.append(source)
+        if incident_id is not None:
+            sets.append("incident_id = ?")
+            params.append(incident_id)
+        if incident_file is not None:
+            sets.append("incident_file = ?")
+            params.append(incident_file)
+        if visible_in_console is not None:
+            sets.append("visible_in_console = ?")
+            params.append(1 if visible_in_console else 0)
+        if message_count is not None:
+            sets.append("message_count = ?")
+            params.append(message_count)
+        if touch_updated_at:
+            sets.append("updated_at = ?")
+            params.append(now)
+        if sets:
+            params.append(thread_id)
+            conn.execute(
+                f"UPDATE chat_threads SET {', '.join(sets)} WHERE thread_id = ?",
+                params,
+            )
+    conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Executor principal (com detalhamento) + wrapper compatível com a CLI/watcher
+# ---------------------------------------------------------------------------
+def run_detailed(
+    user_input: str,
+    *,
+    mode: str = "interactive",
+    actor: str = "acp_agent",
+    thread_id: str | None = None,
+    verbose: bool = False,
+    checkpointer=None,
+    source: str | None = None,
+    visible_in_console: bool | None = None,
+    incident_id: str | None = None,
+    incident_file: str | Path | None = None,
+    title: str | None = None,
+    seed_content: str | None = None,
+) -> dict[str, Any]:
+    """
+    Executa um turno do agente e devolve detalhes completos:
+
+        {"thread_id", "reply", "tool_calls", "messages"}
+
+    `tool_calls` é a lista de chamadas de ferramenta feitas neste turno,
+    agrupando nome, argumentos e resultado: [{name, arguments, result}].
+
+    Quando `thread_id` é informado, grava/atualiza metadados em `chat_threads`
+    (mesmo SQLite do checkpointer, `ACP/agent_memory.sqlite` por padrão).
+    """
+    client, model = build_client()
+    ctx = ActionContext(mode=mode, actor=actor)
+    set_action_context(ctx)
+    system_prompt = build_system_prompt(mode)
+
+    config = {"configurable": {"thread_id": thread_id}} if thread_id else {}
+
+    def _invoke(graph) -> AgentState:
+        existing = graph.get_state(config)
+        existing_values = getattr(existing, "values", None) or {}
+        initial_state = _build_initial_state(
+            user_input,
+            system_prompt,
+            ctx,
+            verbose,
+            model,
+            existing_values,
+            seed_content=seed_content,
+        )
+        return graph.invoke(initial_state, config=config)
+
+    if checkpointer is not None:
+        graph = build_graph(client, model, checkpointer=checkpointer)
+        final = _invoke(graph)
+    elif thread_id is not None:
+        CHECKPOINT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with SqliteSaver.from_conn_string(str(CHECKPOINT_DB_PATH)) as saver:
+            graph = build_graph(client, model, checkpointer=saver)
+            final = _invoke(graph)
+    else:
+        graph = build_graph(client, model, checkpointer=None)
+        final = _invoke(graph)
+
+    openai_messages = _to_openai_messages(final["messages"])
+
+    # Última mensagem de texto do assistente -> reply da API
+    reply = ""
+    for msg in reversed(openai_messages):
+        if msg.get("role") == "assistant" and msg.get("content"):
+            reply = msg["content"]
+            break
+
+    # Tool calls realizados neste turno, agrupados com os respectivos resultados.
+    tool_results_by_id: dict[str, str] = {}
+    for m in openai_messages:
+        if m.get("role") == "tool":
+            tool_results_by_id[m.get("tool_call_id", "")] = m.get("content", "") or ""
+    tool_calls_out: list[dict[str, Any]] = []
+    for m in openai_messages:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            for tc in m["tool_calls"]:
+                tool_calls_out.append(
+                    {
+                        "name": _tc_name(tc),
+                        "arguments": _tc_args(tc),
+                        "result": tool_results_by_id.get(_tc_id(tc), ""),
+                    }
+                )
+
+    # ---- Persistência de metadados da thread (chat_threads) ----
+    if thread_id and checkpointer is None:
+        new_title = title or (user_input[:60] + ("…" if len(user_input) > 60 else ""))
+        with _connect_chat_db(CHECKPOINT_DB_PATH) as conn:
+            _upsert_thread_metadata(
+                conn,
+                thread_id,
+                title=new_title,
+                source=source or "console",
+                incident_id=incident_id,
+                incident_file=str(incident_file) if incident_file else None,
+                visible_in_console=visible_in_console,
+                message_count=len(openai_messages),
+            )
+
+    return {
+        "thread_id": thread_id,
+        "reply": reply,
+        "tool_calls": tool_calls_out,
+        "messages": openai_messages,
     }
 
 
@@ -277,82 +542,158 @@ def run(
     thread_id: str | None = None,
     verbose: bool = False,
     checkpointer=None,
+    source: str | None = None,
+    visible_in_console: bool | None = None,
+    incident_id: str | None = None,
+    incident_file: str | Path | None = None,
+    title: str | None = None,
+    seed_content: str | None = None,
 ) -> str:
     """
-    Executa um turno do agente sobre LangGraph.
+    Executa um turno do agente sobre LangGraph (wrapper 100% compatível com CLI
+    e watcher: devolve apenas o texto da resposta).
 
-    Se `thread_id` for informado, usa `SqliteSaver` em `ACP/agent_memory.sqlite`
-    para persistir o estado da conversa (memória entre turnos e reinícios).
-    Se `checkpointer` for passado explicitamente, ele tem precedência.
+    Novos parâmetros opcionais (retrocompatíveis): `source`, `visible_in_console`,
+    `incident_id`, `incident_file`, `title`, `seed_content` — usados para
+    rastrear metadados da thread em `chat_threads` e semear incidentes legados.
     """
-    client, model = build_client()
-    ctx = ActionContext(mode=mode, actor=actor)
-    set_action_context(ctx)
+    result = run_detailed(
+        user_input,
+        mode=mode,
+        actor=actor,
+        thread_id=thread_id,
+        verbose=verbose,
+        checkpointer=checkpointer,
+        source=source,
+        visible_in_console=visible_in_console,
+        incident_id=incident_id,
+        incident_file=incident_file,
+        title=title,
+        seed_content=seed_content,
+    )
+    return result["reply"]
 
-    system_prompt = build_system_prompt(mode)
 
-    config = {}
-    if thread_id:
-        config["configurable"] = {"thread_id": thread_id}
+# ---------------------------------------------------------------------------
+# Seed de incidente legado + consultas de thread para a Console
+# ---------------------------------------------------------------------------
+def seed_incident_thread_if_needed(
+    thread_id: str,
+    incident_id: str,
+    incident_file: str | Path,
+    db_path: str | Path = CHECKPOINT_DB_PATH,
+) -> dict[str, Any] | None:
+    """
+    Se não houver checkpoint salvo para `thread_id` (incidente legado gerado
+    antes desta versão), registra a thread em `chat_threads` e retorna os dados
+    da semente para injeção como contexto inicial:
 
-    if checkpointer is not None:
-        graph = build_graph(client, model, checkpointer=checkpointer)
-        existing = graph.get_state(config)
-        existing_values = getattr(existing, "values", None) or {}
-        initial_state = _build_initial_state(
-            user_input, system_prompt, ctx, verbose, model, existing_values
-        )
-        final = graph.invoke(initial_state, config=config)
-    elif thread_id is not None:
-        CHECKPOINT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with SqliteSaver.from_conn_string(str(CHECKPOINT_DB_PATH)) as saver:
-            graph = build_graph(client, model, checkpointer=saver)
-            existing = graph.get_state(config)
-            existing_values = getattr(existing, "values", None) or {}
-            initial_state = _build_initial_state(
-                user_input, system_prompt, ctx, verbose, model, existing_values
+        {"thread_id", "incident_id", "incident_file", "content"}
+
+    Se já existe checkpoint, retorna None (nada a semear).
+    """
+    if _checkpoint_exists(db_path, thread_id):
+        return None
+
+    content = Path(incident_file).read_text(encoding="utf-8", errors="replace")
+    now = _iso_now()
+    with _connect_chat_db(db_path) as conn:
+        row = conn.execute("SELECT thread_id FROM chat_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+        if row is None:
+            conn.execute(
+                """
+                INSERT INTO chat_threads
+                    (thread_id, title, source, incident_id, incident_file,
+                     visible_in_console, message_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (thread_id, f"Incidente {incident_id}", "console", incident_id,
+                 str(incident_file), 0, 0, now, now),
             )
-            final = graph.invoke(initial_state, config=config)
-    else:
-        graph = build_graph(client, model, checkpointer=None)
-        initial_state = _build_initial_state(
-            user_input, system_prompt, ctx, verbose, model, None
+            conn.commit()
+    return {
+        "thread_id": thread_id,
+        "incident_id": incident_id,
+        "incident_file": str(incident_file),
+        "content": content,
+    }
+
+
+def list_visible_threads(db_path: str | Path = CHECKPOINT_DB_PATH) -> list[dict[str, Any]]:
+    """Lista threads visíveis no console (visible_in_console = 1), mais recentes primeiro."""
+    with _connect_chat_db(db_path) as conn:
+        cur = conn.execute(
+            """
+            SELECT thread_id, title, source, incident_id, incident_file,
+                   visible_in_console, message_count, created_at, updated_at
+              FROM chat_threads
+             WHERE visible_in_console = 1
+             ORDER BY updated_at DESC
+            """
         )
-        final = graph.invoke(initial_state, config=config)
+        rows = cur.fetchall()
+        return [dict(r) for r in rows]
 
-    # Extrai a última mensagem de texto do assistente
-    openai_messages = _to_openai_messages(final["messages"])
-    for msg in reversed(openai_messages):
-        if msg.get("role") == "assistant" and msg.get("content"):
-            return msg["content"]
 
-    # Síntese graciosa: se o grafo encerrou sem resposta de texto (ex.: atingiu
-    # MAX_AGENT_STEPS chamando tools), faz 1 chamada final SEM tools para obrigar
-    # o modelo a produzir a resposta com base nas evidências já coletadas.
-    synthesis_messages = [
-        *openai_messages,
-        {
-            "role": "user",
-            "content": (
-                "Limite de consultas de ferramentas atingido. Com base exclusivamente "
-                "nas evidências já coletadas acima, apresente agora sua síntese e "
-                "diagnóstico técnico final estruturado."
-            ),
-        },
-    ]
-    try:
-        synth_response = client.chat.completions.create(
-            model=model,
-            messages=synthesis_messages,
-            temperature=0.2,
-        )
-        final_text = (synth_response.choices[0].message.content or "").strip()
-        if final_text:
-            return final_text
-    except Exception as exc:
-        print(f"  [final synthesis error]: {exc}", file=sys.stderr)
+def _normalize_ui_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Normaliza mensagens para a UI do console:
+      - exclui mensagens `system`;
+      - mapeia papeis LangChain (`human`->`user`, `ai`->`assistant`, `tool`->`tool`);
+      - agrupa `tool_calls` e `tool` results do turno `assistant` correspondente
+        em `tool_calls: [{name, arguments, result}]`.
+    """
+    role_map = {"human": "user", "ai": "assistant", "tool": "tool", "system": "system"}
+    tool_results_by_id: dict[str, str] = {}
+    for m in messages:
+        role = m.get("role") if isinstance(m, dict) else getattr(m, "role", None) or getattr(m, "type", None)
+        role = role_map.get(str(role), str(role)) if role else "user"
+        if role == "tool":
+            tc_id = m.get("tool_call_id") if isinstance(m, dict) else getattr(m, "tool_call_id", "")
+            tool_results_by_id[tc_id or ""] = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "") or ""
 
-    return "[WARN] Nenhuma resposta de texto foi produzida pelo agente."
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role") if isinstance(m, dict) else getattr(m, "role", None) or getattr(m, "type", "user")
+        role = role_map.get(str(role), str(role)) if role else "user"
+        if role == "system":
+            continue
+        content = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "") or ""
+        if role == "assistant":
+            entry: dict[str, Any] = {"role": "assistant", "content": content}
+            tcs = m.get("tool_calls") if isinstance(m, dict) else getattr(m, "tool_calls", None) or []
+            if tcs:
+                entry["tool_calls"] = [
+                    {
+                        "name": _tc_name(tc),
+                        "arguments": _tc_args(tc),
+                        "result": tool_results_by_id.get(_tc_id(tc), ""),
+                    }
+                    for tc in tcs
+                ]
+            out.append(entry)
+        elif role == "user":
+            out.append({"role": "user", "content": content})
+        elif role == "tool":
+            # já agrupado no turno assistente correspondente
+            continue
+        else:
+            out.append({"role": role, "content": content})
+    return out
+
+
+def get_thread(thread_id: str, db_path: str | Path = CHECKPOINT_DB_PATH) -> dict[str, Any] | None:
+    """
+    Retorna metadados + mensagens normalizadas para UI de uma thread.
+    Retorna None se a thread não existir em chat_threads.
+    """
+    with _connect_chat_db(db_path) as conn:
+        row = conn.execute("SELECT * FROM chat_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+        if row is None:
+            return None
+        thread = dict(row)
+    messages = _normalize_ui_messages(_load_checkpoint_messages(db_path, thread_id))
+    return {"thread": thread, "messages": messages}
 
 
 if __name__ == "__main__":
@@ -371,7 +712,7 @@ if __name__ == "__main__":
             args.prompt,
             mode="interactive",
             actor="acp_agent",
-            thread_id=args.thread,   # pode ser None -> não persiste
+            thread_id=args.thread,  # pode ser None -> não persiste
             verbose=args.verbose,
         )
         print(f"\n=== Agent Response ===\n{answer}\n")

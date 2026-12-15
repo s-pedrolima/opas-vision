@@ -22,6 +22,16 @@ const state = {
   selectedTicketId: null,
   selectedIncidentFile: null,
 
+  // AI Agent (View 6)
+  aiAgent: {
+    activeThreadId: null,
+    activeIncidentId: null,
+    mode: null,
+    threads: [],
+    messages: [],
+    sending: false,
+  },
+
   // Controle de polling ao vivo
   pollingEnabled: true,
   pollTimer: null,
@@ -36,6 +46,8 @@ const state = {
     incidents: "",
     detailServices: "",
     interlocks: "",
+    threads: "",
+    aiMessages: "",
   },
 
   data: {
@@ -288,6 +300,10 @@ async function refreshAll(force = false) {
         state.data.incidents = items;
         renderIncidentsList(inc.body.total_incidents_stored || items.length);
       }
+    }
+
+    if (state.activeView === "ai-agent") {
+      await loadAiThreads(force);
     }
 
     document.getElementById("lastUpdatedLabel").textContent =
@@ -1424,6 +1440,7 @@ function renderIncidentsList(totalCount) {
 
   const listEl = document.getElementById("incidentsMasterList");
   const assetLinkBtn = document.getElementById("incidentAssetLink");
+  const chatLinkBtn = document.getElementById("incidentChatLink");
 
   if (!items.length) {
     state.selectedIncidentFile = null;
@@ -1431,6 +1448,7 @@ function renderIncidentsList(totalCount) {
     document.getElementById("incidentViewerTitle").textContent = "Incident Report";
     document.getElementById("incidentViewerMeta").textContent = "—";
     assetLinkBtn.classList.add("hidden");
+    chatLinkBtn.classList.add("hidden");
     document.getElementById("incidentViewerBody").innerHTML =
       `<p class="muted">Automated diagnostic reports will appear here when monitoring rules trigger.</p>`;
     return;
@@ -1471,11 +1489,13 @@ async function loadIncidentContent(filename) {
   });
 
   const assetLinkBtn = document.getElementById("incidentAssetLink");
+  const chatLinkBtn = document.getElementById("incidentChatLink");
   const res = await fetchJson(`/api/incidents/${encodeURIComponent(filename)}`);
   if (!res.ok) {
     document.getElementById("incidentViewerTitle").textContent = "Incident Report";
     document.getElementById("incidentViewerMeta").textContent = "Unavailable";
     assetLinkBtn.classList.add("hidden");
+    chatLinkBtn.classList.add("hidden");
     document.getElementById("incidentViewerBody").innerHTML =
       `<p class="muted">Unable to load report: ${esc(res.body?.detail || res.status)}</p>`;
     return;
@@ -1483,6 +1503,7 @@ async function loadIncidentContent(filename) {
 
   const meta = res.body.meta || {};
   const dcnId = meta.dcn_id || "";
+  const incidentId = meta.incident_id || filename;
   document.getElementById("incidentViewerTitle").textContent = humanizeSlug(meta.kind);
   document.getElementById("incidentViewerMeta").textContent =
     `${meta.timestamp || "—"} · ${meta.trigger || ""}`;
@@ -1493,6 +1514,14 @@ async function loadIncidentContent(filename) {
     assetLinkBtn.classList.remove("hidden");
   } else {
     assetLinkBtn.classList.add("hidden");
+  }
+
+  if (incidentId) {
+    chatLinkBtn.innerHTML = `<span>Ask AI Agent</span>${SVG_ARROW_RIGHT}`;
+    chatLinkBtn.dataset.incidentId = incidentId;
+    chatLinkBtn.classList.remove("hidden");
+  } else {
+    chatLinkBtn.classList.add("hidden");
   }
 
   document.getElementById("incidentViewerBody").innerHTML = renderMarkdown(res.body.content || "");
@@ -1550,6 +1579,510 @@ function renderAuditLog() {
       `;
     })
     .join("");
+}
+
+// ---------------------------------------------------------------------------
+// View 6: AI Agent (chat interativo com o agente de operações)
+// ---------------------------------------------------------------------------
+
+async function loadAiThreads(force = false) {
+  const res = await fetchJson("/api/chat/threads");
+  if (!res.ok) {
+    showFeedback("error", `Não foi possível carregar conversas: ${res.body?.detail || res.status}`);
+    return;
+  }
+  const items = res.body.items || [];
+  const fp = JSON.stringify(items);
+  if (!force && fp === state.fingerprints.threads) return;
+  state.fingerprints.threads = fp;
+  state.aiAgent.threads = items;
+  setNavBadge("navBadgeChats", items.length, false);
+  renderAiThreads();
+}
+
+function renderAiThreads() {
+  const listEl = document.getElementById("aiThreadsList");
+  const countEl = document.getElementById("aiThreadsCount");
+  const items = state.aiAgent.threads || [];
+  countEl.textContent = `${items.length} conversation${items.length === 1 ? "" : "s"}`;
+
+  if (!items.length) {
+    listEl.innerHTML = `<div class="empty-pane">Nenhuma conversa ainda. Use "New Chat" ou retome um incidente para começar.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = items
+    .map((t) => {
+      const active = t.thread_id === state.aiAgent.activeThreadId;
+      const when = shortTime(t.updated_at || t.created_at);
+      const msgCount = Number(t.message_count || 0);
+      return `
+        <button class="master-row ${active ? "active" : ""}" data-select-thread="${esc(t.thread_id)}" type="button">
+          <div class="master-row-top">
+            <div class="badge-row">
+              ${t.incident_id ? `<span class="pill pill-neutral mono">INCIDENT</span>` : ""}
+              <span class="pill pill-neutral">${esc(t.source || "console")}</span>
+            </div>
+            <span class="mono muted-sm" style="margin:0;">${when}</span>
+          </div>
+          <div class="master-row-title">${esc(t.title || "Sem título")}</div>
+          <div class="master-row-meta mono">
+            ${esc(t.thread_id)} · ${msgCount} ${msgCount === 1 ? "mensagem" : "mensagens"}${t.incident_id && t.incident_id !== t.thread_id ? ` · ${esc(t.incident_id)}` : ""}
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll("[data-select-thread]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openAiThread(btn.dataset.selectThread);
+    });
+  });
+}
+
+async function openAiThread(threadId) {
+  const res = await fetchJson(`/api/chat/threads/${encodeURIComponent(threadId)}`);
+  if (!res.ok) {
+    showFeedback("error", `Não foi possível carregar a conversa: ${res.body?.detail || res.status}`);
+    return;
+  }
+  setAiMode("chat");
+  document.getElementById("aiIncidentNotice").classList.add("hidden");
+  document.getElementById("aiNewChatView").classList.add("hidden");
+  document.getElementById("aiResumeView").classList.add("hidden");
+  displayAiThread(res.body.thread || {}, res.body.messages || []);
+}
+
+function displayAiThread(thread, messages) {
+  state.aiAgent.activeThreadId = thread.thread_id || null;
+  state.aiAgent.activeIncidentId = thread.incident_id || null;
+  state.fingerprints.aiMessages = "";
+
+  document.getElementById("aiEmptyChat").classList.add("hidden");
+
+  renderAiChatHeader(thread);
+  renderAiMessages(messages);
+  renderAiThreads();
+  scrollAiMessagesToBottom();
+  document.getElementById("aiComposer")?.focus();
+}
+
+function renderAiChatHeader(thread) {
+  document.getElementById("aiChatTitle").textContent = thread.title || (thread.incident_meta ? humanizeSlug(thread.incident_meta.kind) : null) || thread.thread_id || "Conversa";
+  const metaParts = [thread.thread_id || "—"];
+  if (thread.incident_id && thread.incident_id !== thread.thread_id) metaParts.push(`incidente ${thread.incident_id}`);
+  document.getElementById("aiChatMeta").textContent = metaParts.join(" · ");
+
+  const badge = document.getElementById("aiIncidentBadge");
+  if (thread.incident_id) {
+    badge.textContent = `INCIDENT · ${thread.incident_id}`;
+    badge.classList.remove("hidden");
+  } else {
+    badge.classList.add("hidden");
+  }
+}
+
+function renderAiMessages(messages) {
+  const container = document.getElementById("aiMessages");
+  const wrap = document.getElementById("aiMessagesWrap");
+  const empty = document.getElementById("aiEmptyChat");
+  const fp = JSON.stringify(messages);
+
+  if (!state.aiAgent.sending && fp === state.fingerprints.aiMessages) return;
+  state.fingerprints.aiMessages = fp;
+  state.aiAgent.messages = messages || [];
+
+  const wasAtBottom = container.scrollHeight - container.scrollTop <= container.clientHeight + 2;
+  const prevScroll = container.scrollTop;
+  const prevHeight = container.scrollHeight;
+
+  if (!messages.length) {
+    wrap.classList.add("hidden");
+    empty.classList.remove("hidden");
+    container.innerHTML = "";
+    return;
+  }
+  wrap.classList.remove("hidden");
+  empty.classList.add("hidden");
+
+  container.innerHTML = messages.map((m) => renderAiMessage(m)).join("");
+
+  if (prevHeight > 0 && prevHeight > container.clientHeight && !wasAtBottom) {
+    container.scrollTop = (prevScroll / prevHeight) * container.scrollHeight;
+  } else {
+    container.scrollTop = container.scrollHeight;
+  }
+}
+
+function renderAiMessage(m) {
+  const role = String(m.role || "user");
+  const isUser = role === "user";
+  const avatar = isUser ? "U" : "A";
+  const label = isUser ? "Operador" : "Agente";
+  const contentHtml = isUser ? `<p>${esc(m.content || "")}</p>` : renderMarkdown(m.content || "");
+  const toolBlocks = m.tool_calls && m.tool_calls.length ? renderAiToolCalls(m.tool_calls) : "";
+
+  return `
+    <div class="ai-message ${isUser ? "user" : "assistant"}">
+      <div class="ai-avatar">${esc(avatar)}</div>
+      <div>
+        <div class="ai-bubble ${isUser ? "user" : ""}">
+          ${toolBlocks}
+          <div class="ai-content">${contentHtml}</div>
+        </div>
+        <div class="ai-message-meta mono">${esc(label)}</div>
+      </div>
+    </div>
+  `;
+}
+
+function formatJsonValue(value) {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch (_) {
+      return String(value);
+    }
+  }
+  return JSON.stringify(value, null, 2);
+}
+
+function renderAiToolCalls(toolCalls) {
+  return `
+    <details class="ai-tool-block">
+      <summary>
+        <span class="ai-tool-summary-label">${toolCalls.length} ${toolCalls.length === 1 ? "ferramenta carregada" : "ferramentas carregadas"}</span>
+      </summary>
+      <div class="ai-tool-body">
+        ${toolCalls
+          .map(
+            (tc, idx) => `
+            <div class="ai-tool-item">
+              <div class="ai-tool-head"><span class="ai-tool-name mono">#${idx + 1} · ${esc(tc.name)}</span></div>
+              <div class="ai-tool-args"><strong>Argumentos</strong><pre>${esc(formatJsonValue(tc.arguments ?? null))}</pre></div>
+              <div class="ai-tool-result"><strong>Resultado</strong><pre>${esc(formatJsonValue(tc.result ?? null))}</pre></div>
+            </div>
+          `
+          )
+          .join("")}
+      </div>
+    </details>
+  `;
+}
+
+function setAiSending(sending) {
+  state.aiAgent.sending = sending;
+  const input = document.getElementById("aiComposer");
+  const btn = document.getElementById("aiSendBtn");
+  const status = document.getElementById("aiSendingStatus");
+  const hasText = Boolean(input?.value?.trim());
+  status.classList.toggle("hidden", !sending);
+  btn.disabled = sending || !hasText;
+}
+
+function appendAiUserMessage(text) {
+  const container = document.getElementById("aiMessages");
+  const wrap = document.getElementById("aiMessagesWrap");
+  const empty = document.getElementById("aiEmptyChat");
+  wrap.classList.remove("hidden");
+  empty.classList.add("hidden");
+  container.insertAdjacentHTML(
+    "beforeend",
+    `
+    <div class="ai-message user">
+      <div class="ai-avatar">U</div>
+      <div>
+        <div class="ai-bubble user">
+          <div class="ai-content"><p>${esc(text)}</p></div>
+        </div>
+        <div class="ai-message-meta mono">Operador</div>
+      </div>
+    </div>
+  `
+  );
+  container.scrollTop = container.scrollHeight;
+  return container.lastElementChild;
+}
+
+async function sendAiMessageText(text, existingFailedEl = null) {
+  const container = document.getElementById("aiMessages");
+  const wrap = document.getElementById("aiMessagesWrap");
+  const empty = document.getElementById("aiEmptyChat");
+
+  let userEl = existingFailedEl;
+  if (!userEl) {
+    wrap.classList.remove("hidden");
+    empty.classList.add("hidden");
+    container.insertAdjacentHTML(
+      "beforeend",
+      `
+      <div class="ai-message user">
+        <div class="ai-avatar">U</div>
+        <div>
+          <div class="ai-bubble user">
+            <div class="ai-content"><p>${esc(text)}</p></div>
+          </div>
+          <div class="ai-message-meta mono">Operador</div>
+        </div>
+      </div>
+    `
+    );
+    userEl = container.lastElementChild;
+  }
+
+  const input = document.getElementById("aiComposer");
+  const btn = document.getElementById("aiSendBtn");
+
+  const threadId = state.aiAgent.activeThreadId || null;
+  const incidentId = state.aiAgent.activeIncidentId || null;
+
+  input.disabled = true;
+  btn.disabled = true;
+  setAiSending(true);
+  input.value = "";
+
+  document.getElementById("aiNewChatView").classList.add("hidden");
+  document.getElementById("aiEmptyChat").classList.add("hidden");
+  document.getElementById("aiMessagesWrap").classList.remove("hidden");
+
+  try {
+    const res = await fetchJson("/api/chat/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: text,
+        thread_id: threadId,
+        incident_id: incidentId,
+        operator: getOperatorName(),
+      }),
+    });
+    if (!res.ok) throw new Error(res.body?.detail || res.body?.error || `HTTP ${res.status}`);
+
+    const body = res.body || {};
+    state.aiAgent.activeThreadId = body.thread_id || threadId;
+    if (body.thread && body.thread.incident_id) {
+      state.aiAgent.activeIncidentId = body.thread.incident_id;
+    } else if (incidentId) {
+      state.aiAgent.activeIncidentId = incidentId;
+    }
+
+    await loadAiThreads();
+    setAiMode("chat");
+    document.getElementById("aiIncidentNotice").classList.add("hidden");
+    await openAiThread(state.aiAgent.activeThreadId);
+  } catch (err) {
+    showFeedback("error", `Não foi possível enviar a mensagem: ${err.message}`);
+
+    userEl.classList.add("ai-message-failed");
+    const errorBar = document.createElement("div");
+    errorBar.className = "ai-message-error-bar";
+    errorBar.innerHTML = `
+      <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.2 17 15.8H3L10 3.2Z" /><path d="M10 8v3.5M10 13.8h.01" stroke-linecap="square" /></svg>
+      <span class="mono"><strong>Falha ao enviar</strong></span>
+      <span class="mono muted-sm">${esc(err.message)}</span>
+      <button class="btn btn-sm btn-primary ai-retry-btn" type="button">Tentar novamente</button>
+      <button class="btn btn-sm btn-secondary ai-cancel-btn" type="button">Cancelar</button>
+    `;
+    userEl.querySelector(".ai-content").after(errorBar);
+
+    const retryBtn = errorBar.querySelector(".ai-retry-btn");
+    const cancelBtn = errorBar.querySelector(".ai-cancel-btn");
+    retryBtn.addEventListener("click", () => {
+      errorBar.remove();
+      userEl.classList.remove("ai-message-failed");
+      sendAiMessageText(text, userEl);
+    });
+    cancelBtn.addEventListener("click", () => {
+      userEl.remove();
+      const msgsEl = document.getElementById("aiMessages");
+      if (!msgsEl.hasChildNodes() && !state.aiAgent.activeThreadId) {
+        document.getElementById("aiMessagesWrap").classList.add("hidden");
+        document.getElementById("aiNewChatView").classList.remove("hidden");
+      }
+    });
+  } finally {
+    input.disabled = false;
+    setAiSending(false);
+    if (!state.aiAgent.sending) input.focus();
+  }
+}
+
+async function handleAiSend() {
+  const input = document.getElementById("aiComposer");
+  const text = (input.value || "").trim();
+  if (!text || state.aiAgent.sending) return;
+  await sendAiMessageText(text);
+}
+
+function handleAiNewChat() {
+  state.aiAgent.activeThreadId = null;
+  state.aiAgent.activeIncidentId = null;
+  state.fingerprints.aiMessages = "";
+
+  document.getElementById("aiMessages").innerHTML = "";
+
+  setAiMode("new-chat");
+
+  document.getElementById("aiChatTitle").textContent = "New Chat";
+  document.getElementById("aiChatMeta").textContent = "Escreva abaixo para criar uma nova conversa com o agente.";
+  document.getElementById("aiIncidentBadge").classList.add("hidden");
+  document.getElementById("aiSendBtn").disabled = true;
+
+  renderAiThreads();
+  document.getElementById("aiComposer").focus();
+}
+
+function handleAiResumeIncident() {
+  setAiMode("resume-incident");
+  document.getElementById("aiChatTitle").textContent = "Resume Incident";
+  document.getElementById("aiChatMeta").textContent =
+    "Selecione um incidente abaixo para abrir ou retomar o diagnóstico.";
+  document.getElementById("aiIncidentBadge").classList.add("hidden");
+  document.getElementById("aiIncidentSearch")?.focus();
+  renderAiResumeList();
+}
+
+function handleAiSearchIncidents() {
+  const q = document.getElementById("aiIncidentSearch").value || "";
+  renderAiResumeList(q);
+}
+
+function openAiIncidentBySearch() {
+  const q = (document.getElementById("aiIncidentSearch").value || "").trim();
+  if (!q) return;
+  openAiIncident(q);
+}
+
+let aiResumeLatestQuery = "";
+
+function setAiMode(mode) {
+  state.aiAgent.mode = mode;
+
+  const newChatView = document.getElementById("aiNewChatView");
+  const resumeView = document.getElementById("aiResumeView");
+  const messagesWrap = document.getElementById("aiMessagesWrap");
+  const emptyChat = document.getElementById("aiEmptyChat");
+  const composerWrap = document.getElementById("aiComposerWrap");
+  const notice = document.getElementById("aiIncidentNotice");
+
+  newChatView.classList.add("hidden");
+  resumeView.classList.add("hidden");
+  messagesWrap.classList.add("hidden");
+  emptyChat.classList.add("hidden");
+  composerWrap.classList.add("hidden");
+  notice.classList.add("hidden");
+
+  const isChat = mode === "chat";
+  const isResume = mode === "resume-incident";
+  const isNew = mode === "new-chat";
+
+  if (isChat) {
+    messagesWrap.classList.remove("hidden");
+    composerWrap.classList.remove("hidden");
+  } else if (isResume) {
+    resumeView.classList.remove("hidden");
+  } else {
+    newChatView.classList.remove("hidden");
+    composerWrap.classList.remove("hidden");
+  }
+
+  // Feedback visual dos botões de modo no header
+  const newChatBtn = document.getElementById("aiNewChatBtn");
+  const resumeBtn = document.getElementById("aiResumeIncidentBtn");
+  if (newChatBtn && resumeBtn) {
+    if (isChat) {
+      newChatBtn.classList.remove("btn-primary", "active");
+      newChatBtn.classList.add("btn-secondary");
+      resumeBtn.classList.remove("btn-primary", "active");
+      resumeBtn.classList.add("btn-secondary");
+    } else if (isNew) {
+      newChatBtn.classList.remove("btn-secondary");
+      newChatBtn.classList.add("btn-primary", "active");
+      resumeBtn.classList.remove("btn-primary", "active");
+      resumeBtn.classList.add("btn-secondary");
+    } else if (isResume) {
+      resumeBtn.classList.remove("btn-secondary");
+      resumeBtn.classList.add("btn-primary", "active");
+      newChatBtn.classList.remove("btn-primary", "active");
+      newChatBtn.classList.add("btn-secondary");
+    }
+  }
+
+  document.getElementById("aiSendBtn").disabled = state.aiAgent.sending || !(document.getElementById("aiComposer").value || "").trim();
+}
+
+async function loadAiIncidents(query = "") {
+  let incidents = state.data.incidents || [];
+  if (!incidents.length) {
+    const res = await fetchJson("/api/incidents?limit=50");
+    if (res.ok) incidents = res.body.items || [];
+  }
+  const q = (query || "").toLowerCase().trim();
+  return incidents.filter((inc) => {
+    const haystack = `${inc.incident_id || inc.file || ""} ${inc.kind || ""} ${inc.dcn_id || ""} ${inc.timestamp || ""} ${inc.trigger || ""}`.toLowerCase();
+    return !q || haystack.includes(q);
+  });
+}
+
+function renderAiResumeList(query = "") {
+  aiResumeLatestQuery = query;
+  const listEl = document.getElementById("aiResumeList");
+  const emptyEl = document.getElementById("aiResumeEmpty");
+  const countEl = document.getElementById("aiResumeCount");
+
+  loadAiIncidents(query).then((incidents) => {
+    if (query !== aiResumeLatestQuery) return;
+    const filtered = incidents.slice(0, 50);
+    countEl.textContent = `${filtered.length} incidente${filtered.length === 1 ? "" : "s"}`;
+    listEl.innerHTML = "";
+    if (!filtered.length) {
+      emptyEl.classList.remove("hidden");
+      return;
+    }
+    emptyEl.classList.add("hidden");
+    listEl.innerHTML = filtered
+      .map((inc) => {
+        const id = inc.incident_id || inc.file || "—";
+        return `
+          <button class="master-row ai-incident-row" data-incident-id="${esc(id)}" type="button" role="option">
+            <div class="master-row-top">
+              <div class="badge-row">
+                <span class="pill pill-neutral">${esc(inc.kind || "unknown")}</span>
+                <span class="pill pill-neutral mono">${esc(inc.dcn_id || "—")}</span>
+              </div>
+              <span class="mono muted-sm" style="margin:0;">${esc(shortTime(inc.timestamp))}</span>
+            </div>
+            <div class="master-row-title mono">${esc(id)}</div>
+            <div class="master-row-meta mono">${esc(inc.trigger || "Sem gatilho informado")}</div>
+          </button>
+        `;
+      })
+      .join("");
+    listEl.querySelectorAll("[data-incident-id]").forEach((btn) => {
+      btn.addEventListener("click", () => openAiIncident(btn.dataset.incidentId));
+    });
+  });
+}
+
+async function openAiIncident(incidentId) {
+  const res = await fetchJson(`/api/chat/incidents/${encodeURIComponent(incidentId)}`);
+  if (!res.ok) {
+    showFeedback("error", `Não foi possível carregar o incidente ${esc(incidentId)}: ${res.body?.detail || res.status}`);
+    return;
+  }
+  const data = res.body || {};
+  setAiMode("chat");
+  const thread = data.thread || data;
+  const messages = data.messages || [];
+  displayAiThread(thread, messages);
+  document.getElementById("aiIncidentNotice").classList.toggle("hidden", Boolean(data.visible_in_console));
+}
+
+function scrollAiMessagesToBottom() {
+  const container = document.getElementById("aiMessages");
+  if (container) container.scrollTop = container.scrollHeight;
 }
 
 // ---------------------------------------------------------------------------
@@ -1641,6 +2174,12 @@ function init() {
       if (btn.dataset.view === "fleet") {
         refreshAll(false);
       }
+      if (btn.dataset.view === "ai-agent") {
+        loadAiThreads();
+        if (state.aiAgent.mode === null) {
+          handleAiNewChat();
+        }
+      }
     });
   });
 
@@ -1698,6 +2237,13 @@ function init() {
     const dcnId = ev.currentTarget.dataset.dcnId;
     if (dcnId) openAssetDetail(dcnId);
   });
+  document.getElementById("incidentChatLink").addEventListener("click", (ev) => {
+    const incidentId = ev.currentTarget.dataset.incidentId;
+    if (!incidentId) return;
+    switchView("ai-agent");
+    loadAiThreads();
+    openAiIncident(incidentId);
+  });
 
   // Filtros de Audit Log
   document.getElementById("auditAssetFilter").addEventListener("change", (ev) => {
@@ -1735,6 +2281,41 @@ function init() {
       await submitApprovalDecision(action.approvalId, "APPROVE", action.note);
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // View 6: AI Agent — event listeners
+  // ---------------------------------------------------------------------------
+  const aiNewChatBtn = document.getElementById("aiNewChatBtn");
+  const aiResumeIncidentBtn = document.getElementById("aiResumeIncidentBtn");
+  const aiSendBtn = document.getElementById("aiSendBtn");
+  const aiComposer = document.getElementById("aiComposer");
+  const aiIncidentSearch = document.getElementById("aiIncidentSearch");
+  const aiIncidentGoBtn = document.getElementById("aiIncidentGoBtn");
+
+  aiNewChatBtn?.addEventListener("click", handleAiNewChat);
+  aiResumeIncidentBtn?.addEventListener("click", handleAiResumeIncident);
+  aiSendBtn?.addEventListener("click", handleAiSend);
+
+  aiComposer?.addEventListener("input", () => {
+    aiSendBtn.disabled = state.aiAgent.sending || !(aiComposer.value || "").trim();
+  });
+  aiComposer?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      handleAiSend();
+    }
+  });
+
+  aiIncidentSearch?.addEventListener("input", (ev) => {
+    renderAiResumeList(ev.target.value);
+  });
+  aiIncidentSearch?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      openAiIncidentBySearch();
+    }
+  });
+  aiIncidentGoBtn?.addEventListener("click", openAiIncidentBySearch);
 
   refreshAll(true);
   startPolling();

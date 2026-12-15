@@ -3,8 +3,8 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG_FILE="$SCRIPT_DIR/deploy.log"
 LOGS_DIR="$SCRIPT_DIR/logs"
+LOG_FILE="$LOGS_DIR/deploy.log"
 MODE="${1:-}"
 if [ $# -gt 0 ]; then
     shift

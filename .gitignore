@@ -17,6 +17,7 @@ __pycache__/
 *.sqlite-shm
 *.log
 deploy.log
+/logs/
 /OCF/data/
 /Field/faults.json
 ACP/incidents/
@@ -34,3 +35,4 @@ build/
 /skills/
 .design/
 .maestri/
+.impeccable/

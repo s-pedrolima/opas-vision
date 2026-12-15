@@ -130,6 +130,20 @@
             </svg>
           </button>
         </div>
+        <div id="infraStatusBox" class="infra-status-box" aria-label="Infrastructure status">
+          <div id="opcuaStatusRow" class="infra-status-row" title="Checking OPC UA server status...">
+            <span id="opcuaDot" class="live-dot"></span>
+            <span id="opcuaLabel">OPC UA · Checking</span>
+          </div>
+          <div id="historianStatusRow" class="infra-status-row" title="Checking Historian status...">
+            <span id="historianDot" class="live-dot"></span>
+            <span id="historianLabel">Historian · Checking</span>
+          </div>
+          <div id="watcherStatusRow" class="infra-status-row" title="Checking Watcher status...">
+            <span id="watcherDot" class="live-dot"></span>
+            <span id="watcherLabel">Watcher · Checking</span>
+          </div>
+        </div>
         <div id="lastUpdatedLabel" class="sync-time mono">Syncing...</div>
       </div>
     </aside>

@@ -1627,7 +1627,7 @@ function renderAiThreads() {
           </div>
           <div class="master-row-title">${esc(t.title || "Sem título")}</div>
           <div class="master-row-meta mono">
-            ${esc(t.thread_id)} · ${msgCount} mensagem${msgCount === 1 ? "" : "s"}${t.incident_id && t.incident_id !== t.thread_id ? ` · ${esc(t.incident_id)}` : ""}
+            ${esc(t.thread_id)} · ${msgCount} ${msgCount === 1 ? "mensagem" : "mensagens"}${t.incident_id && t.incident_id !== t.thread_id ? ` · ${esc(t.incident_id)}` : ""}
           </div>
         </button>
       `;
@@ -1753,8 +1753,7 @@ function renderAiToolCalls(toolCalls) {
   return `
     <details class="ai-tool-block">
       <summary>
-        <span class="ai-tool-summary-label">Ferramentas chamadas</span>
-        <span class="ai-tool-count mono">${toolCalls.length} chamada${toolCalls.length === 1 ? "" : "s"}</span>
+        <span class="ai-tool-summary-label">${toolCalls.length} ${toolCalls.length === 1 ? "ferramenta carregada" : "ferramentas carregadas"}</span>
       </summary>
       <div class="ai-tool-body">
         ${toolCalls

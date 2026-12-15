@@ -247,7 +247,7 @@ def build_llm() -> tuple[ChatOpenAI, str]:
 # ---------------------------------------------------------------------------
 class AgentState(TypedDict):
     """Estado do grafo. `messages` acumula via add_messages (mensagens nunca são sobrescritas)."""
-    messages: Annotated[list[Any], add_messages]
+    messages: Annotated[list[BaseMessage], add_messages]
     step: int
     action_context: ActionContext | None
     verbose: bool
@@ -255,7 +255,7 @@ class AgentState(TypedDict):
 
 
 # ---------------------------------------------------------------------------
-# Helpers de despacho e serialização (compatibilidade com console/UI)
+# Helpers de despacho
 # ---------------------------------------------------------------------------
 def _dispatch(name: str, arguments: dict[str, Any] | None) -> str:
     """Despacha para tools de leitura (ACP/tools.py) ou de ação segura (ACP/actions.py)."""
@@ -275,216 +275,168 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _tc_id(tc: Any) -> str:
-    if isinstance(tc, dict):
-        return tc.get("id", "")
-    return getattr(tc, "id", "")
-
-
-def _tc_name(tc: Any) -> str:
-    if isinstance(tc, dict):
-        fn = tc.get("function", {})
-        if fn.get("name"):
-            return fn["name"]
-        return tc.get("name", "")
-    fn = getattr(tc, "function", None)
-    if fn and getattr(fn, "name", None):
-        return fn.name
-    return getattr(tc, "name", "")
-
-
-def _tc_args(tc: Any) -> str:
-    if isinstance(tc, dict):
-        fn = tc.get("function", {})
-        if fn.get("arguments"):
-            return fn["arguments"]
-        args = tc.get("args")
-        if args is not None:
-            return json.dumps(args, ensure_ascii=False) if not isinstance(args, str) else args
-        return "{}"
-    fn = getattr(tc, "function", None)
-    if fn and getattr(fn, "arguments", None):
-        return fn.arguments
-    args = getattr(tc, "args", None)
-    if args is not None:
-        return json.dumps(args, ensure_ascii=False) if not isinstance(args, str) else args
-    return "{}"
-
-
-def _get_tool_calls(message: Any) -> list[Any]:
-    """Lê tool_calls de uma mensagem, seja dict, AIMessage ou BaseMessage."""
-    if isinstance(message, dict):
-        return message.get("tool_calls") or []
-    return getattr(message, "tool_calls", []) or []
-
-
 # ---------------------------------------------------------------------------
 # Sanitização defensiva de mensagens (preserva contrato UI + evita 400 da API)
 # ---------------------------------------------------------------------------
-def _safe_parse_args(args: Any) -> dict:
-    """Parse tool call arguments safely, returning {} on any JSON decode error."""
-    if isinstance(args, dict):
-        return args
-    if isinstance(args, str):
-        try:
-            return json.loads(args)
-        except json.JSONDecodeError:
-            return {}
-    return {}
-
-
-def _sanitize_messages(messages: list[Any]) -> list[BaseMessage]:
+def _sanitize_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
     """
-    Converte mensagens (dicts, BaseMessage, AIMessage, etc.) para BaseMessages
-    compatíveis com a API OpenAI/Upstage, filtrando tool_calls órfãos.
+    Filtra tool_calls órfãos de uma lista de BaseMessage.
 
     Regras de sanitização (defensiva contra checkpoints antigos/corrompidos):
-      1. Coleta todos os `tool_call_id` de mensagens `role == "tool"`.
-      2. Em mensagens `role == "assistant"`/`AIMessage` com `tool_calls`, mantém apenas
+      1. Coleta todos os `tool_call_id` de mensagens `ToolMessage`.
+      2. Em mensagens `AIMessage` com `tool_calls`, mantém apenas
          os cujos `id` estejam no conjunto de respondidos.
-      3. Se nenhum `tool_call` sobrar, não inclui a chave `tool_calls`; se `content`
+      3. Se nenhum `tool_call` sobrar, remove `tool_calls`; se `content`
          também estiver vazio, omite a mensagem stub vazia.
-      4. Omite mensagens `role == "tool"` órfãs cujo `tool_call_id` não corresponda
+      4. Omite `ToolMessage` órfãs cujo `tool_call_id` não corresponda
          a nenhum `tool_call` mantido, evitando rejeição do histórico pela API.
 
     Retorna lista de BaseMessage (SystemMessage, HumanMessage, AIMessage, ToolMessage).
     """
-    role_map = {"human": "user", "ai": "assistant", "tool": "tool", "system": "system"}
-
-    def _role_of(m: Any) -> str:
-        if isinstance(m, dict):
-            raw = m.get("role", "user")
-        else:
-            raw = getattr(m, "role", None) or getattr(m, "type", "user")
-        return role_map.get(str(raw), str(raw))
-
-    def _content_of(m: Any) -> str:
-        if isinstance(m, dict):
-            return m.get("content") or ""
-        return getattr(m, "content", "") or ""
-
-    def _tool_calls_of(m: Any) -> list[Any]:
-        if isinstance(m, dict):
-            return m.get("tool_calls") or []
-        return getattr(m, "tool_calls", []) or []
-
-    def _tool_call_id_of(m: Any) -> str | None:
-        if isinstance(m, dict):
-            return m.get("tool_call_id")
-        return getattr(m, "tool_call_id", None)
-
-    # 1. Quais tool_call_id foram respondidos (mensagens role == "tool")?
+    # 1. Quais tool_call_id foram respondidos (mensagens ToolMessage)?
     responded_tool_call_ids: set[str] = set()
     for m in messages:
-        if _role_of(m) == "tool":
-            tc_id = _tool_call_id_of(m)
-            if tc_id:
-                responded_tool_call_ids.add(str(tc_id))
+        if isinstance(m, ToolMessage) and m.tool_call_id:
+            responded_tool_call_ids.add(m.tool_call_id)
 
-    # 2. Quais tool_calls de assistant foram respondidos?
+    # 2. Quais tool_calls de AIMessage foram respondidos?
     kept_tool_call_ids: set[str] = set()
     for m in messages:
-        if _role_of(m) == "assistant":
-            for tc in _tool_calls_of(m):
-                tc_id = _tc_id(tc)
-                if tc_id and str(tc_id) in responded_tool_call_ids:
-                    kept_tool_call_ids.add(str(tc_id))
+        if isinstance(m, AIMessage) and m.tool_calls:
+            for tc in m.tool_calls:
+                tc_id = tc.get("id")
+                if tc_id and tc_id in responded_tool_call_ids:
+                    kept_tool_call_ids.add(tc_id)
 
-    # 3. Constrói a lista de saída, filtrando órfãos e convertendo para BaseMessage.
+    # 3. Constrói a lista de saída, filtrando órfãos.
     out: list[BaseMessage] = []
     for m in messages:
-        role = _role_of(m)
-        content = _content_of(m)
-
-        if role == "tool":
-            tc_id = _tool_call_id_of(m)
+        if isinstance(m, ToolMessage):
             # Mantém apenas tool messages cujo tool_call_id foi mantido.
-            if tc_id is not None and str(tc_id) not in kept_tool_call_ids:
+            if m.tool_call_id is not None and m.tool_call_id not in kept_tool_call_ids:
                 continue  # tool órfão: descarta
-            out.append(ToolMessage(content=content, tool_call_id=tc_id or ""))
+            out.append(m)
             continue
 
-        if role == "assistant":
-            tool_calls = _tool_calls_of(m)
-            if tool_calls:
-                kept = [tc for tc in tool_calls if str(_tc_id(tc) or "") in kept_tool_call_ids]
+        if isinstance(m, AIMessage):
+            if m.tool_calls:
+                kept = [tc for tc in m.tool_calls if tc.get("id") in kept_tool_call_ids]
                 if kept:
                     out.append(
                         AIMessage(
-                            content=content,
-                            tool_calls=[
-                                {
-                                    "id": _tc_id(tc),
-                                    "name": _tc_name(tc),
-                                    "args": _safe_parse_args(_tc_args(tc)),
-                                    "type": "tool_call",
-                                }
-                                for tc in kept
-                            ],
+                            content=m.content or "",
+                            tool_calls=kept,
                         )
                     )
                 else:
                     # Nenhum tool_call respondeu: descarta a chave tool_calls.
                     # Se content também estiver vazio, omite a mensagem stub.
-                    if content.strip():
-                        out.append(AIMessage(content=content))
+                    if (m.content or "").strip():
+                        out.append(AIMessage(content=m.content or ""))
                     # else: omite mensagem vazia
             else:
-                out.append(AIMessage(content=content))
+                out.append(m)
             continue
 
-        # user / system / outros: passa adiante.
-        if role == "user":
-            out.append(HumanMessage(content=content))
-        elif role == "system":
-            out.append(SystemMessage(content=content))
-        else:
-            # fallback genérico
-            out.append(HumanMessage(content=content))
+        # SystemMessage / HumanMessage / outros: passa adiante.
+        out.append(m)
 
     return out
 
 
 # ---------------------------------------------------------------------------
-# Conversão para dicts puros (compatibilidade com run_detailed, get_thread, console)
+# Normalização para UI do console (aceita BaseMessage OU dicts já normalizados)
 # ---------------------------------------------------------------------------
-def _to_openai_messages(messages: list[Any]) -> list[dict[str, Any]]:
+def _normalize_ui_messages(messages: list[Any]) -> list[dict[str, Any]]:
     """
-    Converte mensagens para dicts puros compatíveis com a API OpenAI-compatible
-    e com o contrato de serialização da UI.
+    Normaliza mensagens para a UI do console:
+      - exclui mensagens `system`;
+      - mapeia papeis LangChain (`human`->`user`, `ai`->`assistant`, `tool`->`tool`);
+      - agrupa `tool_calls` e `tool` results do turno `assistant` correspondente
+        em `tool_calls: [{name, arguments, result}]`.
 
-    Reutiliza _sanitize_messages() (que já filtra tool_calls órfãos) e converte
-    a lista de BaseMessage resultante para o formato de dict esperado pela UI.
+    Aceita `list[BaseMessage]` (de checkpoints / run_detailed) E permanece
+    idempotente para dicts já normalizados pela UI (`{"role": "user"|"assistant", ...}`).
     """
-    sanitized = _sanitize_messages(messages)
+    role_map = {"human": "user", "ai": "assistant", "tool": "tool", "system": "system"}
+
+    def _get_role(m: Any) -> str:
+        if isinstance(m, dict):
+            role = m.get("role") or m.get("type")
+        else:
+            role = getattr(m, "role", None) or getattr(m, "type", None)
+        return role_map.get(str(role), str(role)) if role else "user"
+
+    def _get_content(m: Any) -> str:
+        if isinstance(m, dict):
+            return m.get("content") or ""
+        return getattr(m, "content", "") or ""
+
+    def _get_tool_calls(m: Any) -> list[Any]:
+        if isinstance(m, dict):
+            return m.get("tool_calls") or []
+        return getattr(m, "tool_calls", []) or []
+
+    def _get_tool_call_id(m: Any) -> str:
+        if isinstance(m, dict):
+            return m.get("tool_call_id", "")
+        return getattr(m, "tool_call_id", "") or ""
+
+    def _get_name(tc: Any) -> str:
+        return tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")
+
+    def _get_args(tc: Any) -> dict:
+        return tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {}) or {}
+
+    def _get_id(tc: Any) -> str:
+        return tc.get("id", "") if isinstance(tc, dict) else getattr(tc, "id", "")
+
+    tool_results_by_id: dict[str, str] = {}
+    for m in messages:
+        role = _get_role(m)
+        if role == "tool":
+            tc_id = _get_tool_call_id(m)
+            tool_results_by_id[tc_id or ""] = _get_content(m)
 
     out: list[dict[str, Any]] = []
-    for msg in sanitized:
-        if isinstance(msg, SystemMessage):
-            out.append({"role": "system", "content": msg.content})
-        elif isinstance(msg, HumanMessage):
-            out.append({"role": "user", "content": msg.content})
-        elif isinstance(msg, AIMessage):
-            entry: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
-            if msg.tool_calls:
-                entry["tool_calls"] = [
-                    {
-                        "id": tc.get("id", ""),
-                        "type": "function",
-                        "function": {
-                            "name": tc.get("name", ""),
-                            "arguments": json.dumps(tc.get("args", {})) if isinstance(tc.get("args"), dict) else tc.get("args", "{}"),
-                        },
-                    }
-                    for tc in msg.tool_calls
-                ]
-            out.append(entry)
-        elif isinstance(msg, ToolMessage):
-            entry = {"role": "tool", "content": msg.content or "", "tool_call_id": msg.tool_call_id or ""}
-            out.append(entry)
+    for m in messages:
+        role = _get_role(m)
+        if role == "system":
+            continue
+        content = _get_content(m)
+        if role == "assistant":
+            tcs = _get_tool_calls(m)
+            norm_tcs = [
+                {
+                    "name": tc.get("name", ""),
+                    "arguments": tc["arguments"],
+                    "result": tc["result"],
+                }
+                if isinstance(tc, dict) and "arguments" in tc and "result" in tc
+                else {
+                    "name": _get_name(tc),
+                    "arguments": json.dumps(_get_args(tc), ensure_ascii=False),
+                    "result": tool_results_by_id.get(_get_id(tc), ""),
+                }
+                for tc in tcs
+            ]
+            if out and out[-1].get("role") == "assistant":
+                prev = out[-1]
+                if content:
+                    prev["content"] = f"{prev['content']}\n\n{content}" if prev.get("content") else content
+                if norm_tcs:
+                    prev.setdefault("tool_calls", []).extend(norm_tcs)
+            else:
+                entry: dict[str, Any] = {"role": "assistant", "content": content}
+                if norm_tcs:
+                    entry["tool_calls"] = norm_tcs
+                out.append(entry)
+        elif role == "user":
+            out.append({"role": "user", "content": content})
+        elif role == "tool":
+            continue
         else:
-            # fallback genérico
-            out.append({"role": "assistant", "content": getattr(msg, "content", "") or ""})
+            out.append({"role": role, "content": content})
     return out
 
 
@@ -505,18 +457,18 @@ def node_reason(state: AgentState, llm_with_tools: ChatOpenAI) -> AgentState:
 def node_act(state: AgentState, verbose: bool = False) -> AgentState:
     """Nó 2: executa cada tool chamada pela LLM e injeta os resultados como ToolMessage."""
     last = state["messages"][-1]
-    tool_calls = _get_tool_calls(last)
+    if not isinstance(last, AIMessage) or not last.tool_calls:
+        return {"messages": []}
 
     tool_messages: list[ToolMessage] = []
-    for tc in tool_calls:
-        tool_name = _tc_name(tc)
-        raw_args = _tc_args(tc)
+    for tc in last.tool_calls:
+        tool_name = tc.get("name", "")
+        args = tc.get("args") or {}
+
         try:
-            parsed_args = json.loads(raw_args)
-        except json.JSONDecodeError as exc:
-            result = json.dumps({"error": f"Invalid JSON arguments: {exc}"}, ensure_ascii=False)
-        else:
-            result = _dispatch(tool_name, parsed_args)
+            result = _dispatch(tool_name, args)
+        except Exception as exc:
+            result = json.dumps({"error": f"Failed to execute tool '{tool_name}': {exc}"}, ensure_ascii=False)
 
         if verbose:
             print(f"\n  [result {tool_name}]:\n{result}\n")
@@ -527,7 +479,7 @@ def node_act(state: AgentState, verbose: bool = False) -> AgentState:
             print(f"             <- {preview}")
 
         tool_messages.append(
-            ToolMessage(content=result, tool_call_id=_tc_id(tc), name=tool_name)
+            ToolMessage(content=result, tool_call_id=tc.get("id", ""), name=tool_name)
         )
 
     return {"messages": tool_messages}
@@ -536,7 +488,7 @@ def node_act(state: AgentState, verbose: bool = False) -> AgentState:
 def should_continue(state: AgentState) -> Literal["act", "__end__"]:
     """Aresta condicional após `reason`: se a LLM pediu tools, executa; senão, encerra."""
     last = state["messages"][-1]
-    return "act" if _get_tool_calls(last) else "__end__"
+    return "act" if isinstance(last, AIMessage) and last.tool_calls else "__end__"
 
 
 def after_act(state: AgentState, max_steps: int = MAX_AGENT_STEPS) -> Literal["synthesize", "reason"]:
@@ -857,42 +809,38 @@ def run_detailed(
             config=config,
         )
 
-    openai_messages = _to_openai_messages(final["messages"])
+    # Trabalha diretamente com BaseMessage sanitizadas
+    sanitized = _sanitize_messages(final["messages"])
 
-    # Limita a extração ao turno atual: mensagens a partir da última
-    # mensagem `role == "user"`.
+    # Limita a extração ao turno atual: mensagens a partir da última HumanMessage.
     user_idx = None
-    for i in range(len(openai_messages) - 1, -1, -1):
-        if openai_messages[i].get("role") == "user":
+    for i in range(len(sanitized) - 1, -1, -1):
+        if isinstance(sanitized[i], HumanMessage):
             user_idx = i
             break
-    turn_messages = openai_messages[user_idx:] if user_idx is not None else openai_messages
+    turn_messages = sanitized[user_idx:] if user_idx is not None else sanitized
 
     # Última mensagem de texto do assistente do turno atual -> reply da API.
     reply = ""
     for msg in reversed(turn_messages):
-        if (
-            msg.get("role") == "assistant"
-            and msg.get("content")
-            and not msg.get("tool_calls")
-        ):
-            reply = msg["content"]
+        if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
+            reply = msg.content
             break
 
     # Tool calls realizados neste turno, agrupados com os respectivos resultados.
     tool_results_by_id: dict[str, str] = {}
     for m in turn_messages:
-        if m.get("role") == "tool":
-            tool_results_by_id[m.get("tool_call_id", "")] = m.get("content", "") or ""
+        if isinstance(m, ToolMessage):
+            tool_results_by_id[m.tool_call_id or ""] = m.content or ""
     tool_calls_out: list[dict[str, Any]] = []
     for m in turn_messages:
-        if m.get("role") == "assistant" and m.get("tool_calls"):
-            for tc in m["tool_calls"]:
+        if isinstance(m, AIMessage) and m.tool_calls:
+            for tc in m.tool_calls:
                 tool_calls_out.append(
                     {
-                        "name": _tc_name(tc),
-                        "arguments": _tc_args(tc),
-                        "result": tool_results_by_id.get(_tc_id(tc), ""),
+                        "name": tc.get("name", ""),
+                        "arguments": json.dumps(tc.get("args") or {}, ensure_ascii=False),
+                        "result": tool_results_by_id.get(tc.get("id", ""), ""),
                     }
                 )
 
@@ -908,14 +856,14 @@ def run_detailed(
                 incident_id=incident_id,
                 incident_file=str(incident_file) if incident_file else None,
                 visible_in_console=visible_in_console,
-                message_count=len(_normalize_ui_messages(openai_messages)),
+                message_count=len(_normalize_ui_messages(sanitized)),
             )
 
     return {
         "thread_id": thread_id,
         "reply": reply,
         "tool_calls": tool_calls_out,
-        "messages": openai_messages,
+        "messages": _normalize_ui_messages(sanitized),
     }
 
 
@@ -1022,82 +970,6 @@ def list_visible_threads(db_path: str | Path = CHECKPOINT_DB_PATH) -> list[dict[
     return items
 
 
-def _normalize_ui_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """
-    Normaliza mensagens para a UI do console:
-      - exclui mensagens `system`;
-      - mapeia papeis LangChain (`human`->`user`, `ai`->`assistant`, `tool`->`tool`);
-      - agrupa `tool_calls` e `tool` results do turno `assistant` correspondente
-        em `tool_calls: [{name, arguments, result}]`.
-    """
-    role_map = {"human": "user", "ai": "assistant", "tool": "tool", "system": "system"}
-    
-    def _get_role(m: Any) -> str:
-        if isinstance(m, dict):
-            # Checkpoint messages use 'type' key, others use 'role'
-            role = m.get("role") or m.get("type")
-        else:
-            role = getattr(m, "role", None) or getattr(m, "type", None)
-        return role_map.get(str(role), str(role)) if role else "user"
-    
-    def _get_content(m: Any) -> str:
-        if isinstance(m, dict):
-            return m.get("content") or ""
-        return getattr(m, "content", "") or ""
-    
-    def _get_tool_calls(m: Any) -> list[Any]:
-        if isinstance(m, dict):
-            return m.get("tool_calls") or []
-        return getattr(m, "tool_calls", []) or []
-    
-    def _get_tool_call_id(m: Any) -> str:
-        if isinstance(m, dict):
-            return m.get("tool_call_id", "")
-        return getattr(m, "tool_call_id", "") or ""
-
-    tool_results_by_id: dict[str, str] = {}
-    for m in messages:
-        role = _get_role(m)
-        if role == "tool":
-            tc_id = _get_tool_call_id(m)
-            tool_results_by_id[tc_id or ""] = _get_content(m)
-
-    out: list[dict[str, Any]] = []
-    for m in messages:
-        role = _get_role(m)
-        if role == "system":
-            continue
-        content = _get_content(m)
-        if role == "assistant":
-            tcs = _get_tool_calls(m)
-            norm_tcs = [
-                {
-                    "name": _tc_name(tc),
-                    "arguments": _tc_args(tc),
-                    "result": tool_results_by_id.get(_tc_id(tc), ""),
-                }
-                for tc in tcs
-            ]
-            if out and out[-1].get("role") == "assistant":
-                prev = out[-1]
-                if content:
-                    prev["content"] = f"{prev['content']}\n\n{content}" if prev.get("content") else content
-                if norm_tcs:
-                    prev.setdefault("tool_calls", []).extend(norm_tcs)
-            else:
-                entry: dict[str, Any] = {"role": "assistant", "content": content}
-                if norm_tcs:
-                    entry["tool_calls"] = norm_tcs
-                out.append(entry)
-        elif role == "user":
-            out.append({"role": "user", "content": content})
-        elif role == "tool":
-            continue
-        else:
-            out.append({"role": role, "content": content})
-    return out
-
-
 def get_thread(thread_id: str, db_path: str | Path = CHECKPOINT_DB_PATH) -> dict[str, Any] | None:
     """
     Retorna metadados + mensagens normalizadas para UI de uma thread.
@@ -1125,7 +997,7 @@ def _run_graph_self_test() -> None:
         síntese recebe `tools=None`, provando que node_synthesize executou de verdade).
       - Cenário 2: Turno 1 atinge max_steps=2 (synthesize) e Turno 2 na mesma
         thread com step=0 consegue chamar tool e retornar resposta final.
-      - Sanitização de tool_calls órfãos em _sanitize_messages / _to_openai_messages.
+      - Sanitização de tool_calls órfãos em _sanitize_messages.
     """
     import tempfile
     from pathlib import Path
@@ -1139,11 +1011,12 @@ def _run_graph_self_test() -> None:
             self.name = name
             self.args = args
 
-    class FakeMsg(AIMessage):
-        def __init__(self, content, tool_calls=None):
-            super().__init__(content=content)
-            if tool_calls:
-                self.tool_calls = [
+    def make_aimsg(content, tool_calls=None):
+        """Create AIMessage with proper tool_calls format for checkpoint serialization."""
+        if tool_calls:
+            return AIMessage(
+                content=content,
+                tool_calls=[
                     {
                         "id": tc.id,
                         "name": tc.name,
@@ -1151,7 +1024,9 @@ def _run_graph_self_test() -> None:
                         "type": "tool_call",
                     }
                     for tc in tool_calls
-                ]
+                ],
+            )
+        return AIMessage(content=content)
 
     class FakeCompletions:
         def __init__(self, sequence):
@@ -1207,30 +1082,18 @@ def _run_graph_self_test() -> None:
     def _tc_ids(messages) -> set:
         ids = set()
         for m in messages:
-            # Handle both dict and BaseMessage objects
-            if isinstance(m, dict):
-                role = m.get("role", "") or m.get("type", "")
-                tcs = m.get("tool_calls") or []
-            else:
-                role = getattr(m, "type", None) or getattr(m, "role", "")
-                tcs = getattr(m, "tool_calls", []) or []
-            if role in ("assistant", "ai"):
-                for tc in tcs:
-                    tc_id = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", "")
-                    ids.add(tc_id)
+            if isinstance(m, AIMessage) and m.tool_calls:
+                for tc in m.tool_calls:
+                    tc_id = tc.get("id")
+                    if tc_id:
+                        ids.add(tc_id)
         return ids
 
     def _tool_result_ids(messages) -> set:
         ids = set()
         for m in messages:
-            if isinstance(m, dict):
-                role = m.get("role", "") or m.get("type", "")
-                tc_id = m.get("tool_call_id", "")
-            else:
-                role = getattr(m, "type", None) or getattr(m, "role", "")
-                tc_id = getattr(m, "tool_call_id", "")
-            if role == "tool":
-                ids.add(tc_id)
+            if isinstance(m, ToolMessage) and m.tool_call_id:
+                ids.add(m.tool_call_id)
         return ids
 
     print("=== Teste de regressão do grafo LangGraph (sem LLM real) ===")
@@ -1239,9 +1102,9 @@ def _run_graph_self_test() -> None:
     # Cenário 1: max_steps=2 -> reason(act) -> reason(act) -> synthesize
     # ------------------------------------------------------------------
     seq1 = [
-        FakeMsg("I'll start by gathering...", [FakeTC("tc_1", "get_state_statistics", {})]),
-        FakeMsg("", [FakeTC("tc_2", "get_recent_cycles", {})]),
-        FakeMsg("## Diagnóstico Final Sintetizado"),
+        make_aimsg("I'll start by gathering...", [FakeTC("tc_1", "get_state_statistics", {})]),
+        make_aimsg("", [FakeTC("tc_2", "get_recent_cycles", {})]),
+        make_aimsg("## Diagnóstico Final Sintetizado"),
     ]
 
     completions1 = FakeCompletions(seq1)
@@ -1270,7 +1133,7 @@ def _run_graph_self_test() -> None:
 
         # Validacao: zero tool_calls órfãos no checkpoint
         with SqliteSaver.from_conn_string(str(db_path)) as saver:
-            cp = saver.get({"configurable": {"thread_id": "graph-test-1"}})
+            cp = saver.get({"configurable": {"thread_id": "graph-test-1", "checkpoint_ns": ""}})
             msgs = list(cp.get("channel_values", {}).get("messages", []) or [])
             tc_ids_set = _tc_ids(msgs)
             tool_result_ids_set = _tool_result_ids(msgs)
@@ -1279,15 +1142,8 @@ def _run_graph_self_test() -> None:
             )
             # A síntese final foi persistida no checkpoint
             last = msgs[-1] if msgs else None
-            last_role = (
-                last.get("role") if isinstance(last, dict)
-                else getattr(last, "role", None) or getattr(last, "type", None)
-            )
-            last_content = (
-                last.get("content") if isinstance(last, dict)
-                else getattr(last, "content", "")
-            )
-            assert last_role in ("assistant", "ai") and "Diagnóstico Final Sintetizado" in str(last_content), (
+            last_content = getattr(last, "content", "")
+            assert isinstance(last, AIMessage) and "Diagnóstico Final Sintetizado" in str(last_content), (
                 f"última mensagem do checkpoint não é a síntese: {last!r}"
             )
 
@@ -1333,56 +1189,45 @@ def _run_graph_self_test() -> None:
     print("  [1/3] Cenario 1: MAX_AGENT_STEPS -> act -> synthesize            (PASS)")
 
     # ------------------------------------------------------------------
-    # Cenário 1b: _sanitize_messages / _to_openai_messages sanitizam tool_calls orfaos
+    # Cenário 1b: _sanitize_messages sanitiza tool_calls orfaos
     # ------------------------------------------------------------------
-    # Simula checkpoint antigo/corrompido: assistant com 2 tool_calls, mas
-    # apenas um deles (tc_ok) tem uma mensagem role="tool" correspondente.
-    msg_assistant_orphan = {
-        "role": "assistant",
-        "content": "",
-        "tool_calls": [
-            {"id": "tc_ok", "type": "function", "function": {"name": "get_state_statistics", "arguments": "{}"}},
-            {"id": "tc_orfao", "type": "function", "function": {"name": "get_recent_cycles", "arguments": "{}"}},
+    # Simula checkpoint antigo/corrompido: AIMessage com 2 tool_calls, mas
+    # apenas um deles (tc_ok) tem uma mensagem ToolMessage correspondente.
+    msg_assistant_orphan = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "tc_ok", "name": "get_state_statistics", "args": {}, "type": "tool_call"},
+            {"id": "tc_orfao", "name": "get_recent_cycles", "args": {}, "type": "tool_call"},
         ],
-    }
-    msg_tool_ok = {
-        "role": "tool",
-        "tool_call_id": "tc_ok",
-        "content": '{"states": []}',
-    }
-    msg_tool_orphan = {
-        "role": "tool",
-        "tool_call_id": "tc_orfao_orphan",
-        "content": "resposta sem chamada correspondente",
-    }
-    sanitized = _to_openai_messages(
-        [msg_assistant_orphan, msg_tool_ok, msg_tool_orphan]
     )
-    roles = [m["role"] for m in sanitized]
-    assert roles == ["assistant", "tool"], f"roles inesperados apos sanitizacao: {roles}"
+    msg_tool_ok = ToolMessage(content='{"states": []}', tool_call_id="tc_ok")
+    msg_tool_orphan = ToolMessage(content="resposta sem chamada correspondente", tool_call_id="tc_orfao_orphan")
+
+    sanitized = _sanitize_messages([msg_assistant_orphan, msg_tool_ok, msg_tool_orphan])
+    roles = [type(m).__name__ for m in sanitized]
+    assert roles == ["AIMessage", "ToolMessage"], f"roles inesperados apos sanitizacao: {roles}"
     assistant_msg = sanitized[0]
-    assert "tool_calls" in assistant_msg, "tool_calls deveria ser mantido (tem respondido)"
-    assert len(assistant_msg["tool_calls"]) == 1, (
-        f"deveria manter apenas 1 tool_call (o respondido), got {len(assistant_msg['tool_calls'])}"
+    assert isinstance(assistant_msg, AIMessage) and assistant_msg.tool_calls, "tool_calls deveria ser mantido (tem respondido)"
+    assert len(assistant_msg.tool_calls) == 1, (
+        f"deveria manter apenas 1 tool_call (o respondido), got {len(assistant_msg.tool_calls)}"
     )
-    assert assistant_msg["tool_calls"][0]["id"] == "tc_ok", (
-        f"deveria manter apenas tc_ok, got {assistant_msg['tool_calls'][0]['id']}"
+    assert assistant_msg.tool_calls[0].get("id") == "tc_ok", (
+        f"deveria manter apenas tc_ok, got {assistant_msg.tool_calls[0].get('id')}"
     )
     tool_msg = sanitized[1]
-    assert tool_msg["role"] == "tool" and tool_msg["tool_call_id"] == "tc_ok"
+    assert isinstance(tool_msg, ToolMessage) and tool_msg.tool_call_id == "tc_ok"
 
-    # Caso extremo: assistant com tool_calls onde NENHUM foi respondido,
+    # Caso extremo: AIMessage com tool_calls onde NENHUM foi respondido,
     # e content vazio -> a mensagem deve ser omitida inteira.
-    msg_assistant_all_orphan = {
-        "role": "assistant",
-        "content": "",
-        "tool_calls": [
-            {"id": "tc_sem_resposta", "type": "function", "function": {"name": "x", "arguments": "{}"}},
+    msg_assistant_all_orphan = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "tc_sem_resposta", "name": "x", "args": {}, "type": "tool_call"},
         ],
-    }
-    sanitized2 = _to_openai_messages([msg_assistant_all_orphan])
+    )
+    sanitized2 = _sanitize_messages([msg_assistant_all_orphan])
     assert sanitized2 == [], (
-        f"assistant com tool_calls orfaos e content vazio deveria ser omitido, got {sanitized2}"
+        f"AIMessage com tool_calls orfaos e content vazio deveria ser omitido, got {sanitized2}"
     )
 
     print("  [2/3] Sanitização de tool_calls órfãos                        (PASS)")
@@ -1392,9 +1237,9 @@ def _run_graph_self_test() -> None:
     # thread com step=0 consegue chamar tool e retornar resposta final.
     # ------------------------------------------------------------------
     seq2a = [
-        FakeMsg("Analise o ciclo", [FakeTC("tc_3", "get_state_statistics", {})]),
-        FakeMsg("", [FakeTC("tc_4", "get_recent_cycles", {})]),
-        FakeMsg("## Síntese do Turno 1"),
+        make_aimsg("Analise o ciclo", [FakeTC("tc_3", "get_state_statistics", {})]),
+        make_aimsg("", [FakeTC("tc_4", "get_recent_cycles", {})]),
+        make_aimsg("## Síntese do Turno 1"),
     ]
     completions2a = FakeCompletions(seq2a)
 
@@ -1421,8 +1266,8 @@ def _run_graph_self_test() -> None:
 
         # Turno 2 na mesma thread: step resetado para 0, consegue chamar tool
         seq2b = [
-            FakeMsg("E os detalhes?", [FakeTC("tc_5", "get_state_statistics", {})]),
-            FakeMsg("Detalhes analisados com sucesso."),
+            make_aimsg("E os detalhes?", [FakeTC("tc_5", "get_state_statistics", {})]),
+            make_aimsg("Detalhes analisados com sucesso."),
         ]
         completions2b = FakeCompletions(seq2b)
 

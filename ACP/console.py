@@ -57,7 +57,7 @@ try:
         restart_dcn_service,
         update_work_order_status,
     )
-    from ACP.agent_lg import (
+    from ACP.agent import (
         CHECKPOINT_DB_PATH,
         _connect_chat_db,
         _normalize_ui_messages,
@@ -89,7 +89,7 @@ except ImportError:
         restart_dcn_service,
         update_work_order_status,
     )
-    from agent_lg import (
+    from agent import (
         CHECKPOINT_DB_PATH,
         _connect_chat_db,
         _normalize_ui_messages,

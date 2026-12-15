@@ -39,7 +39,7 @@ O projeto aplica um princípio fundamental de sistemas híbridos:
 │   └── data/                   # Banco historian.db (ignorado pelo git)
 ├── ACP/                        # Advanced Computing Platform
 │   ├── tools.py                # 6 ferramentas somente-leitura + schemas JSON
-│   ├── agent.py                # Agent Loop em Python puro (OpenAI SDK)
+│   ├── agent.py                # Agent LangGraph + ChatOpenAI (tool-calling, checkpointer, HITL)
 │   ├── watcher.py              # Detector determinístico que aciona o agente
 │   └── incidents/              # Relatórios de incidentes gerados automaticamente
 ├── assets/                     # Recursos visuais da documentação (architecture.png)

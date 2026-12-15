@@ -39,13 +39,11 @@ from typing import Any
 # Permite rodar tanto `python ACP/watcher.py` quanto `python -m ACP.watcher`
 try:
     from ACP.actions import ActionContext
-    from ACP.agent import build_client
-    from ACP.agent_lg import run
+    from ACP.agent import build_llm, run
     from ACP.tools import DCN_ID
 except ImportError:
     from actions import ActionContext
-    from agent import build_client
-    from agent_lg import run
+    from agent import build_llm, run
     from tools import DCN_ID
 
 # ---------------------------------------------------------------------------
@@ -491,10 +489,10 @@ def save_incident_report(
 # Loop principal do Watcher
 # ---------------------------------------------------------------------------
 def run_watcher(dry_run: bool = False, verbose: bool = False) -> None:
-    client = None
+    llm = None
     model = "dry-run"
     if not dry_run:
-        client, model = build_client()
+        llm, model = build_llm()
 
     raise_deg = DEGRADATION_BASELINE_SEC * DEGRADATION_RAISE_FACTOR
     clear_deg = DEGRADATION_BASELINE_SEC * DEGRADATION_CLEAR_FACTOR

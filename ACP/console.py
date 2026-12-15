@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import socket
 import subprocess
 import tempfile
@@ -69,6 +70,7 @@ try:
     from ACP.tools import (
         DCN_ID,
         INCIDENTS_DIR,
+        OPCUA_ENDPOINT,
         _parse_incident_markdown,
         get_docker_status,
         get_live_machine_state,
@@ -100,6 +102,7 @@ except ImportError:
     from tools import (
         DCN_ID,
         INCIDENTS_DIR,
+        OPCUA_ENDPOINT,
         _parse_incident_markdown,
         get_docker_status,
         get_live_machine_state,
@@ -167,6 +170,107 @@ class ApprovalDecisionRequest(BaseModel):
 
 def _now_utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _build_opcua_status(live: dict[str, Any] | None) -> dict[str, Any]:
+    """Constrói o objeto explícito de conectividade OPC UA a partir do snapshot live."""
+    if not live:
+        return {
+            "online": False,
+            "endpoint": OPCUA_ENDPOINT,
+            "latency_ms": None,
+            "last_read_utc": None,
+            "error": "No DCN adapters registered",
+        }
+    online = "error" not in live
+    return {
+        "online": online,
+        "endpoint": live.get("endpoint") or OPCUA_ENDPOINT,
+        "latency_ms": live.get("latency_ms") if online else None,
+        "last_read_utc": live.get("server_time_utc"),
+        "error": None if online else (live.get("details") or live.get("error")),
+    }
+
+
+def _detect_local_services() -> dict[str, dict[str, Any]]:
+    """Detecta processos locais Historian e Watcher lendo `/proc/*/cmdline` (sem subprocesso)."""
+    result: dict[str, dict[str, Any]] = {
+        "historian": {"online": False, "pid": None},
+        "watcher": {"online": False, "pid": None, "mode": None},
+    }
+    proc_dir = Path("/proc")
+    if not proc_dir.exists():
+        return result
+
+    current_pid = os.getpid()
+    try:
+        entries = list(proc_dir.iterdir())
+    except OSError:
+        return result
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == current_pid:
+            continue
+
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+
+        args = [arg for arg in raw.decode("utf-8", errors="ignore").split("\x00") if arg]
+        if not args or "python" not in Path(args[0]).name.lower():
+            continue
+
+        if not result["historian"]["online"] and any(
+            arg == "historian.py" or arg.endswith("/historian.py") for arg in args[1:]
+        ):
+            result["historian"] = {"online": True, "pid": pid}
+
+        if not result["watcher"]["online"] and any(
+            arg == "watcher.py" or arg.endswith("/watcher.py") for arg in args[1:]
+        ):
+            mode = "dry-run" if "--dry-run" in args[1:] else "active"
+            result["watcher"] = {"online": True, "pid": pid, "mode": mode}
+
+        if result["historian"]["online"] and result["watcher"]["online"]:
+            break
+
+    return result
+
+
+def _build_infra_status(
+    opcua_status: dict[str, Any],
+    local_services: dict[str, Any] | None,
+    last_telemetry_age_sec: float | None = None,
+) -> dict[str, Any]:
+    """Monta o bloco consolidado `infra` (OPC UA, Historian e Watcher) para `/api/fleet`."""
+    services = local_services or {}
+    hist = services.get("historian") or {}
+    watch = services.get("watcher") or {}
+
+    hist_online = bool(hist.get("online"))
+    watch_online = bool(watch.get("online"))
+
+    return {
+        "opcua": opcua_status,
+        "historian": {
+            "online": hist_online,
+            "pid": hist.get("pid") if hist_online else None,
+            "last_telemetry_age_sec": last_telemetry_age_sec,
+            "error": None if hist_online else "Historian process not running",
+        },
+        "watcher": {
+            "online": watch_online,
+            "pid": watch.get("pid") if watch_online else None,
+            "mode": watch.get("mode") if watch_online else None,
+            "error": None if watch_online else "Watcher process not running",
+        },
+    }
 
 
 def _list_incidents_in_dir(
@@ -347,17 +451,20 @@ def create_app(
     fleet_adapters: list[DCNAssetAdapter] | None = None,
     chat_db_path: Path | None = None,
     chat_runner: Callable | None = None,
+    local_services_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> FastAPI:
     """Cria a instância FastAPI da ACP Management Console.
 
     `chat_db_path` sobrescreve o caminho do SQLite de threads do chat
     (padrão: `ACP/agent_memory.sqlite`). `chat_runner` permite injetar um
     executador de turno substituto (ex.: fake sem LLM) para testes.
+    `local_services_fn` permite injetar detector de processos locais em testes.
     """
     active_ctx = ctx or ActionContext(mode="interactive", actor="acp_console")
     adapters = fleet_adapters if fleet_adapters is not None else default_fleet_adapters()
     adapter_by_id = {a.dcn_id: a for a in adapters}
     chat_db = chat_db_path or CHECKPOINT_DB_PATH
+    services_detector = local_services_fn if local_services_fn is not None else _detect_local_services
 
     app = FastAPI(
         title="Vision ACP — Operations Console",
@@ -394,9 +501,12 @@ def create_app(
 
         asset_summaries: list[dict[str, Any]] = []
         interlocks_by_asset: dict[str, list[dict[str, Any]]] = {}
+        primary_live: dict[str, Any] | None = None
 
         for adapter in adapters:
             live, stats, _cycles, docker = await _collect_asset_raw(adapter, tail_logs=0)
+            if primary_live is None:
+                primary_live = live
             summary, interlocks = _compute_asset_snapshot(
                 adapter, live, stats, docker, work_orders, approvals
             )
@@ -404,8 +514,15 @@ def create_app(
             interlocks_by_asset[adapter.dcn_id] = interlocks
 
         online_count = sum(1 for a in asset_summaries if a["health"] != "OFFLINE")
+        opcua_status = _build_opcua_status(primary_live)
+        local_services = await asyncio.to_thread(services_detector)
+        last_telemetry_age_sec = (
+            asset_summaries[0].get("last_telemetry_age_sec") if asset_summaries else None
+        )
         return {
             "server_time_utc": _now_utc_iso(),
+            "opcua": opcua_status,
+            "infra": _build_infra_status(opcua_status, local_services, last_telemetry_age_sec),
             "summary": {
                 "total_assets": len(asset_summaries),
                 "online_assets": online_count,
@@ -449,6 +566,7 @@ def create_app(
 
         return {
             "server_time_utc": _now_utc_iso(),
+            "opcua": _build_opcua_status(live),
             "asset": summary,
             "subsystems": subsystems,
             "process_phases": stats.get("states") or [],
@@ -839,6 +957,8 @@ def _run_api_self_test() -> None:
         live_state_holder = {
             "state": {
                 "server_time_utc": _now_utc_iso(),
+                "endpoint": OPCUA_ENDPOINT,
+                "latency_ms": 12.4,
                 "dcn_id": DCN_ID,
                 "machine_state": 2,
                 "machine_state_name": "WELDING",
@@ -881,6 +1001,7 @@ def _run_api_self_test() -> None:
                 "recent_full_cycle_sec": 28.6,
                 "baseline_throughput_pieces_per_hour": 143.4,
                 "recent_throughput_pieces_per_hour": 125.9,
+                "last_telemetry_age_sec": 1.2,
                 "states": [],
                 "actuator_timings": [{"stroke": "Base_Up -> Base_Up_Sensor", "state": 1, "baseline_median_sec": 5.02, "recent_median_sec": 8.54, "delta_pct": 70.1, "samples": 100}],
             },
@@ -889,12 +1010,18 @@ def _run_api_self_test() -> None:
             docker_exec_fn=fake_exec,
         )
 
+        fake_local_services = lambda: {
+            "historian": {"online": True, "pid": 1234},
+            "watcher": {"online": True, "pid": 1235, "mode": "active"},
+        }
+
         app = create_app(
             ctx=test_ctx,
             incidents_dir=inc_dir,
             fleet_adapters=[test_adapter],
             chat_db_path=chat_db,
             chat_runner=fake_runner,
+            local_services_fn=fake_local_services,
         )
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -924,11 +1051,48 @@ def _run_api_self_test() -> None:
             assert code == 200 and fleet["summary"]["total_assets"] == 1, fleet
             assert fleet["assets"][0]["health"] == "DEGRADED", fleet["assets"][0]
             assert fleet["interlocks_by_asset"][DCN_ID][0]["passed"] is False, fleet["interlocks_by_asset"]
+            assert fleet["opcua"]["online"] is True, fleet["opcua"]
+            assert fleet["opcua"]["endpoint"] == OPCUA_ENDPOINT, fleet["opcua"]
+            assert fleet["opcua"]["latency_ms"] == 12.4, fleet["opcua"]
+            assert fleet["opcua"]["last_read_utc"] is not None, fleet["opcua"]
+            assert fleet["opcua"]["error"] is None, fleet["opcua"]
+            assert fleet["infra"]["opcua"] == fleet["opcua"], fleet["infra"]
+            assert fleet["infra"]["historian"] == {
+                "online": True,
+                "pid": 1234,
+                "last_telemetry_age_sec": 1.2,
+                "error": None,
+            }, fleet["infra"]["historian"]
+            assert fleet["infra"]["watcher"] == {
+                "online": True,
+                "pid": 1235,
+                "mode": "active",
+                "error": None,
+            }, fleet["infra"]["watcher"]
+            offline_status = _build_opcua_status(
+                {"server_time_utc": _now_utc_iso(), "error": "Failed to read OPC UA server", "details": "Connection refused"}
+            )
+            assert offline_status["online"] is False and offline_status["error"] == "Connection refused", offline_status
+            assert _build_opcua_status(None)["online"] is False
+            offline_infra = _build_infra_status(
+                offline_status,
+                {"historian": {"online": False, "pid": None}, "watcher": {"online": False, "pid": None, "mode": None}},
+                None,
+            )
+            assert offline_infra["historian"]["online"] is False, offline_infra["historian"]
+            assert offline_infra["historian"]["error"] == "Historian process not running", offline_infra["historian"]
+            assert offline_infra["watcher"]["online"] is False, offline_infra["watcher"]
+            assert offline_infra["watcher"]["mode"] is None, offline_infra["watcher"]
+            assert offline_infra["watcher"]["error"] == "Watcher process not running", offline_infra["watcher"]
             print("  [2/14] GET /api/fleet returns universal asset summary           (PASS)")
 
             # 3. Asset detail + 404 para ativo inexistente
             code, detail = _http_request(base_url, "GET", f"/api/assets/{DCN_ID}")
             assert code == 200 and len(detail["subsystems"]) == 1, detail
+            assert detail["opcua"]["online"] is True, detail["opcua"]
+            assert detail["opcua"]["endpoint"] == OPCUA_ENDPOINT, detail["opcua"]
+            assert detail["opcua"]["latency_ms"] == 12.4, detail["opcua"]
+            assert detail["opcua"]["error"] is None, detail["opcua"]
             code_404, _ = _http_request(base_url, "GET", "/api/assets/DCN-UNKNOWN")
             assert code_404 == 404, code_404
             print("  [3/14] GET /api/assets/{dcn_id} returns drill-down + 404 guard  (PASS)")

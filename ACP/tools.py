@@ -186,6 +186,7 @@ def _compute_actuator_timings(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 async def _fetch_opcua_snapshot() -> dict[str, Any]:
     """Conecta no servidor OPC UA, lê todas as 13 tags em lote e desconecta."""
     all_tags = ["Machine_State", *ACTUATOR_TAGS, *SENSOR_TAGS]
+    t0 = time.perf_counter()
 
     # Timeout curto (3 s) para a tool não travar o agente se o servidor estiver fora
     async with Client(url=OPCUA_ENDPOINT, timeout=3) as client:
@@ -193,11 +194,14 @@ async def _fetch_opcua_snapshot() -> dict[str, Any]:
         nodes = [client.get_node(f"ns={ns_idx};s={DCN_ID}/{tag}") for tag in all_tags]
         values = await client.read_values(nodes)
 
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     data = dict(zip(all_tags, values))
     state_code = int(data["Machine_State"])
 
     return {
         "server_time_utc": _now_utc_iso(),
+        "endpoint": OPCUA_ENDPOINT,
+        "latency_ms": latency_ms,
         "dcn_id": DCN_ID,
         "machine_state": state_code,
         "machine_state_name": STATE_NAMES.get(state_code, f"UNKNOWN_{state_code}"),

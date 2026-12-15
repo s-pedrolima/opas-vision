@@ -217,6 +217,125 @@ function setNavBadge(id, count, isAlert = false) {
   el.classList.toggle("alert", isAlert && n > 0);
 }
 
+function renderOpcuaStatus(opcua) {
+  const row = document.getElementById("opcuaStatusRow");
+  const dot = document.getElementById("opcuaDot");
+  const label = document.getElementById("opcuaLabel");
+  if (!row || !dot || !label) return;
+
+  if (!opcua || typeof opcua.online !== "boolean") {
+    dot.className = "live-dot";
+    label.textContent = "OPC UA · Unknown";
+    row.title = "OPC UA server status unavailable";
+    return;
+  }
+
+  const details = [];
+  if (opcua.endpoint) details.push(`Endpoint: ${opcua.endpoint}`);
+
+  if (opcua.online) {
+    dot.className = "live-dot active";
+    label.textContent = "OPC UA · Online";
+    if (opcua.latency_ms !== null && opcua.latency_ms !== undefined) {
+      details.push(`Latency: ${opcua.latency_ms} ms`);
+    }
+    if (opcua.last_read_utc) {
+      details.push(`Last read: ${shortTime(opcua.last_read_utc)}`);
+    }
+    row.title = details.length ? details.join("\n") : "OPC UA server online";
+  } else {
+    dot.className = "live-dot offline";
+    label.textContent = "OPC UA · Offline";
+    if (opcua.error) {
+      details.push(`Error: ${opcua.error}`);
+    }
+    if (opcua.last_read_utc) {
+      details.push(`Last attempt: ${shortTime(opcua.last_read_utc)}`);
+    }
+    row.title = details.length ? details.join("\n") : "OPC UA server offline";
+  }
+}
+
+function renderHistorianStatus(historian) {
+  const row = document.getElementById("historianStatusRow");
+  const dot = document.getElementById("historianDot");
+  const label = document.getElementById("historianLabel");
+  if (!row || !dot || !label) return;
+
+  if (!historian || typeof historian.online !== "boolean") {
+    dot.className = "live-dot";
+    label.textContent = "Historian · Unknown";
+    row.title = "Historian status unavailable";
+    return;
+  }
+
+  const details = [];
+  if (historian.pid !== null && historian.pid !== undefined) {
+    details.push(`PID: ${historian.pid}`);
+  }
+  if (historian.last_telemetry_age_sec !== null && historian.last_telemetry_age_sec !== undefined) {
+    details.push(`Last sample: ${historian.last_telemetry_age_sec}s ago`);
+  }
+
+  if (historian.online) {
+    dot.className = "live-dot active";
+    label.textContent = "Historian · Online";
+    row.title = details.length ? details.join("\n") : "Historian online";
+  } else {
+    dot.className = "live-dot offline";
+    label.textContent = "Historian · Offline";
+    if (historian.error) {
+      details.push(`Error: ${historian.error}`);
+    }
+    row.title = details.length ? details.join("\n") : "Historian offline";
+  }
+}
+
+function renderWatcherStatus(watcher) {
+  const row = document.getElementById("watcherStatusRow");
+  const dot = document.getElementById("watcherDot");
+  const label = document.getElementById("watcherLabel");
+  if (!row || !dot || !label) return;
+
+  if (!watcher || typeof watcher.online !== "boolean") {
+    dot.className = "live-dot";
+    label.textContent = "Watcher · Unknown";
+    row.title = "Watcher status unavailable";
+    return;
+  }
+
+  const details = [];
+  if (watcher.mode) {
+    details.push(`Mode: ${watcher.mode}`);
+  }
+  if (watcher.pid !== null && watcher.pid !== undefined) {
+    details.push(`PID: ${watcher.pid}`);
+  }
+
+  if (watcher.online) {
+    dot.className = "live-dot active";
+    label.textContent = "Watcher · Online";
+    row.title = details.length ? details.join("\n") : "Watcher online";
+  } else {
+    dot.className = "live-dot offline";
+    label.textContent = "Watcher · Offline";
+    if (watcher.error) {
+      details.push(`Error: ${watcher.error}`);
+    }
+    row.title = details.length ? details.join("\n") : "Watcher offline";
+  }
+}
+
+function renderInfraStatus(infra, fallbackOpcua) {
+  const opcua = (infra && infra.opcua) || fallbackOpcua || null;
+  const historian = (infra && infra.historian) || null;
+  const watcher = (infra && infra.watcher) || null;
+
+  renderOpcuaStatus(opcua);
+  renderHistorianStatus(historian);
+  renderWatcherStatus(watcher);
+}
+
 // ---------------------------------------------------------------------------
 // API REST Client & Ciclo de Sincronização
 // ---------------------------------------------------------------------------
@@ -256,6 +375,7 @@ async function refreshAll(force = false) {
 
     if (fl.ok) {
       state.data.fleet = fl.body;
+      renderInfraStatus(fl.body.infra, fl.body.opcua);
       syncAssetFilterDropdowns(fl.body.assets || []);
       renderFleet(fl.body);
       const ilFp = JSON.stringify(fl.body.interlocks_by_asset || {});
@@ -269,6 +389,7 @@ async function refreshAll(force = false) {
 
     if (needDetail && det && det.ok) {
       state.data.assetDetail = det.body;
+      if (det.body.opcua) renderOpcuaStatus(det.body.opcua);
       renderAssetDetail(det.body, force);
     }
 
@@ -594,6 +715,7 @@ async function openAssetDetail(dcnId) {
   const res = await fetchJson(`/api/assets/${encodeURIComponent(dcnId)}`);
   if (res.ok) {
     state.data.assetDetail = res.body;
+    if (res.body.opcua) renderOpcuaStatus(res.body.opcua);
     renderAssetDetail(res.body, true);
   } else {
     showFeedback("error", `Failed to load asset details: ${res.body?.detail || res.status}`);

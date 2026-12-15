@@ -536,6 +536,42 @@ a {
   background: #22c55e;
 }
 
+.live-dot.offline {
+  background: #ef4444;
+}
+
+.infra-status-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--rail-border-strong);
+  background: var(--rail-elevated);
+  color: var(--rail-text-sec);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: default;
+}
+
+.infra-status-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.infra-status-row > span:not(.live-dot) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .sidebar .rail-icon-btn {
   width: 31px;
   height: 31px;

@@ -4,8 +4,11 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_FILE="$SCRIPT_DIR/deploy.log"
+LOGS_DIR="$SCRIPT_DIR/logs"
 MODE="${1:-}"
-EXTRA_FLAG="${2:-}"
+if [ $# -gt 0 ]; then
+    shift
+fi
 PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python3"
 
 if [ ! -x "$PYTHON_BIN" ]; then
@@ -23,35 +26,85 @@ check_docker() {
     fi
 }
 
+print_logs_usage() {
+    echo "Usage: $0 logs <service>"
+    echo ""
+    echo "Available log targets:"
+    echo "  opcua      - OCF OPC UA Server (logs/opcua.log)"
+    echo "  io_sim     - Field I/O Simulation (logs/io_sim.log)"
+    echo "  historian  - OCF Historian (logs/historian.log)"
+    echo "  watcher    - ACP Watcher (logs/watcher.log)"
+    echo "  console    - ACP Management Console (logs/console.log)"
+    echo "  deploy     - Orchestration log (deploy.log)"
+    echo "  all        - Tail all service logs in logs/*.log"
+}
+
 run_python_script() {
     local rel_path="$1"
-    local title="$2"
-    local extra_args="${3:-}"
+    local log_name="$2"
+    local open_terminal="$3"
+    local title="$4"
+    shift 4
     local full_path="$SCRIPT_DIR/$rel_path"
+    local log_path="$LOGS_DIR/$log_name"
 
     if [ ! -f "$full_path" ]; then
         log_message "⚠️ $rel_path not found"
         return 1
     fi
 
-    local command="cd \"$SCRIPT_DIR\" && \"$PYTHON_BIN\" \"$full_path\" $extra_args"
-
-    if command -v gnome-terminal >/dev/null 2>&1; then
-        gnome-terminal --title="$title" -- bash -c "$command; exec bash" >/dev/null 2>&1 &
-    else
-        bash -lc "$command" >>"$LOG_FILE" 2>&1 &
-        log_message "⚠️ gnome-terminal not found; running $rel_path in background"
+    if [ "$open_terminal" = true ]; then
+        if command -v gnome-terminal >/dev/null 2>&1; then
+            local cmd="cd \"$SCRIPT_DIR\" && \"$PYTHON_BIN\" -u \"$full_path\""
+            if [ $# -gt 0 ]; then
+                local arg
+                for arg in "$@"; do
+                    cmd+=" $(printf '%q' "$arg")"
+                done
+            fi
+            cmd+=" 2>&1 | tee -a \"$log_path\"; exec bash"
+            gnome-terminal --title="$title" -- bash -c "$cmd" >/dev/null 2>&1 &
+            return 0
+        else
+            log_message "⚠️ gnome-terminal not found; running $rel_path in background (log: logs/$log_name)"
+        fi
     fi
+
+    (
+        cd "$SCRIPT_DIR" || exit 1
+        nohup "$PYTHON_BIN" -u "$full_path" "$@" >>"$log_path" 2>&1 </dev/null &
+    )
 }
 
-case $MODE in
+case "$MODE" in
     start)
+        DEBUG_MODE=false
+        DRY_RUN=false
+
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --debug)
+                    DEBUG_MODE=true
+                    ;;
+                --dry-run)
+                    DRY_RUN=true
+                    ;;
+                *)
+                    echo "❌ Unknown option for 'start': $1" >&2
+                    echo "Usage: $0 start [--debug] [--dry-run]" >&2
+                    exit 1
+                    ;;
+            esac
+            shift
+        done
+
+        mkdir -p "$LOGS_DIR"
         log_message "🟢 Starting O-PAS + ACP environment..."
         check_docker
 
         # 1. Camada OCF: Servidor OPC UA sobe primeiro para o Node-RED conectar sem erro
         log_message "📡 Starting OPC UA Server..."
-        run_python_script "OCF/opcua_server.py" "OCF - OPC UA Server"
+        run_python_script "OCF/opcua_server.py" "opcua.log" false "OCF - OPC UA Server"
         sleep 2
 
         # 2. Camada DCN: OpenPLC + Node-RED no Docker Swarm
@@ -68,30 +121,34 @@ case $MODE in
 
         # 3. Camada de Campo: Welding Station simulada (Modbus TCP <-> OpenPLC)
         log_message "🏭 Starting Welding Station I/O Simulation..."
-        run_python_script "Field/IO_Simulation.py" "Field - IO Simulation"
+        run_python_script "Field/IO_Simulation.py" "io_sim.log" false "Field - IO Simulation"
 
         # 4. Camada OCF: Historian (OPC UA -> SQLite)
         log_message "🗄️ Starting Historian..."
-        run_python_script "OCF/historian.py" "OCF - Historian"
+        run_python_script "OCF/historian.py" "historian.log" false "OCF - Historian"
 
         # 5. Camada ACP: Watcher determinístico -> AI Agent
         #    Dica: rode `./Simulation.sh start --dry-run` para vigiar sem chamar a LLM
-        WATCHER_ARGS=""
-        if [ "$EXTRA_FLAG" = "--dry-run" ]; then
-            WATCHER_ARGS="--dry-run"
+        if [ "$DRY_RUN" = true ]; then
             log_message "👀 Starting ACP Watcher (DRY-RUN mode)..."
+            run_python_script "ACP/watcher.py" "watcher.log" false "ACP - Watcher" "--dry-run"
         else
             log_message "🤖 Starting ACP Watcher (AI Agent active)..."
+            run_python_script "ACP/watcher.py" "watcher.log" false "ACP - Watcher"
         fi
-        run_python_script "ACP/watcher.py" "ACP - Watcher" "$WATCHER_ARGS"
 
         # 6. Camada ACP: Interface Web de Gestão (Nível 3 MOM/APM, porta 8090)
-        log_message "🖥️ Starting ACP Management Console..."
-        run_python_script "ACP/console.py" "ACP - Management Console"
+        if [ "$DEBUG_MODE" = true ]; then
+            log_message "🖥️ Starting ACP Management Console (debug terminal)..."
+        else
+            log_message "🖥️ Starting ACP Management Console..."
+        fi
+        run_python_script "ACP/console.py" "console.log" "$DEBUG_MODE" "ACP - Management Console"
 
         log_message "✅ All layers started!"
         log_message " Level 2 Local HMI (Node-RED): http://localhost:1881/dashboard/page1"
         log_message " Level 3 ACP Management Console: http://localhost:8090"
+        log_message " Service logs: $LOGS_DIR (use './Simulation.sh logs <service>')"
         ;;
 
     stop)
@@ -135,18 +192,65 @@ case $MODE in
             echo "  None (normal operation)"
         fi
 
-        echo -e "\n📝 Last lines from log:"
+        echo -e "\n📂 Service Logs:"
+        echo "  $LOGS_DIR (use '$0 logs <service>' to tail)"
+
+        echo -e "\n📝 Last lines from deploy.log:"
         tail -5 "$LOG_FILE" 2>/dev/null || echo "  No log found"
         ;;
 
+    logs)
+        TARGET="${1:-}"
+        if [ -z "$TARGET" ]; then
+            print_logs_usage
+            exit 0
+        fi
+
+        case "$TARGET" in
+            opcua)     target_file="$LOGS_DIR/opcua.log" ;;
+            io_sim)    target_file="$LOGS_DIR/io_sim.log" ;;
+            historian) target_file="$LOGS_DIR/historian.log" ;;
+            watcher)   target_file="$LOGS_DIR/watcher.log" ;;
+            console)   target_file="$LOGS_DIR/console.log" ;;
+            deploy)    target_file="$LOG_FILE" ;;
+            all)
+                shopt -s nullglob
+                log_files=("$LOGS_DIR"/*.log)
+                shopt -u nullglob
+                if [ ${#log_files[@]} -eq 0 ]; then
+                    echo "⚠️ No log files found in $LOGS_DIR. Start the simulation first with: $0 start" >&2
+                    exit 1
+                fi
+                tail -n 20 -f "${log_files[@]}"
+                exit 0
+                ;;
+            *)
+                echo "❌ Unknown log target: $TARGET" >&2
+                echo "" >&2
+                print_logs_usage >&2
+                exit 1
+                ;;
+        esac
+
+        if [ ! -f "$target_file" ]; then
+            echo "⚠️ Log file not found: $target_file" >&2
+            echo "Start the simulation first with: $0 start" >&2
+            exit 1
+        fi
+
+        tail -n 50 -f "$target_file"
+        ;;
+
     *)
-        echo "Usage: $0 {start [--dry-run]|stop|status}"
+        echo "Usage: $0 {start [--debug] [--dry-run]|stop|status|logs [service]}"
         echo ""
         echo "Commands:"
-        echo "  start            - Start OPC UA, Docker stack, Simulation, Historian, Watcher, and ACP Console"
-        echo "  start --dry-run  - Same as start, but Watcher runs without calling the LLM API"
-        echo "  stop             - Stop all Python services and remove Docker stack"
-        echo "  status           - Show Docker stack, Python services, and active faults"
+        echo "  start             - Start all services in background (logs in logs/)"
+        echo "  start --debug     - Same as start, but opens ACP Console in a gnome-terminal"
+        echo "  start --dry-run   - Same as start, but Watcher runs without calling the LLM API"
+        echo "  stop              - Stop all Python services and remove Docker stack"
+        echo "  status            - Show Docker stack, Python services, active faults, and logs location"
+        echo "  logs [service]    - Tail logs (opcua|io_sim|historian|watcher|console|deploy|all)"
         exit 1
         ;;
 esac

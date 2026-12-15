@@ -13,6 +13,8 @@ __pycache__/
 *.db-shm
 *.sqlite3
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.log
 deploy.log
 /OCF/data/
@@ -31,3 +33,4 @@ build/
 /.agents/
 /skills/
 .design/
+.maestri/

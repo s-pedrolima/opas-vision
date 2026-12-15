@@ -255,19 +255,81 @@ def node_act(state: AgentState, verbose: bool = False) -> AgentState:
 
 
 def should_continue(state: AgentState) -> Literal["act", "__end__"]:
-    """Aresta condicional: se a LLM pediu tools, executa; senão, encerra."""
-    if state["step"] >= MAX_AGENT_STEPS:
-        return "__end__"
+    """Aresta condicional após `reason`: se a LLM pediu tools, executa; senão, encerra.
+
+    Nota: o limite de steps NÃO é checado aqui. A guarda determinística vive
+    exclusivamente em `after_act` (após `act`), de modo que toda `tool_call`
+    emitida sempre recebe sua mensagem `role="tool"`, garantindo ZERO
+    `tool_calls` órfãos no checkpoint.
+    """
     last = state["messages"][-1]
     return "act" if _get_tool_calls(last) else "__end__"
 
 
-def build_graph(client: OpenAI, model: str, checkpointer=None):
-    """Constrói e compila o StateGraph do agente ACP."""
+def after_act(state: AgentState, max_steps: int = MAX_AGENT_STEPS) -> Literal["synthesize", "reason"]:
+    """Aresta condicional após `act`: se o orçamento de steps se esgotou,
+    dispara a síntese final; senão, continua raciocinando."""
+    if state["step"] >= max_steps:
+        return "synthesize"
+    return "reason"
+
+
+def node_synthesize(state: AgentState, client: OpenAI, model: str) -> AgentState:
+    """Nó de síntese final: chamado quando o limite MAX_AGENT_STEPS é atingido.
+
+    Monta as mensagens de síntese a partir do histórico atual (sem salvar o
+    prompt sintético de usuário no estado — apenas a resposta final do
+    assistente, que é persistida no checkpointer). Chama a LLM SEM passar
+    `tools`, forçando uma resposta de texto com base nas evidências coletadas.
+    """
+    synthesis_messages = [
+        *_to_openai_messages(state["messages"]),
+        {
+            "role": "user",
+            "content": (
+                "Limite de consultas de ferramentas atingido neste turno. Com base exclusivamente "
+                "nas evidências já coletadas acima, apresente agora sua síntese e "
+                "diagnóstico técnico final estruturado."
+            ),
+        },
+    ]
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=synthesis_messages,
+            temperature=0.2,
+        )
+        final_text = (response.choices[0].message.content or "").strip()
+        if final_text:
+            return {"messages": [{"role": "assistant", "content": final_text}]}
+    except Exception as exc:
+        print(f"  [synthesis error]: {exc}", file=sys.stderr)
+    return {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "[WARN] Limite de consultas atingido e nenhuma síntese de texto foi produzida pelo agente.",
+            }
+        ]
+    }
+
+
+def build_graph(
+    client: OpenAI, model: str, checkpointer=None, max_steps: int = MAX_AGENT_STEPS
+):
+    """Constrói e compila o StateGraph do agente ACP.
+
+    Fluxo:
+      START -> reason
+      reason --(tool_calls)--> act --(step < max_steps)--> reason
+      reason --(no tool_calls)--> END
+      act --(step >= max_steps)--> synthesize -> END
+    """
     builder = StateGraph(AgentState)
 
     builder.add_node("reason", lambda s: node_reason(s, client, model))
     builder.add_node("act", lambda s: node_act(s, s.get("verbose", False)))
+    builder.add_node("synthesize", lambda s: node_synthesize(s, client, model))
 
     builder.add_edge(START, "reason")
     builder.add_conditional_edges(
@@ -275,7 +337,12 @@ def build_graph(client: OpenAI, model: str, checkpointer=None):
         should_continue,
         {"act": "act", "__end__": END},
     )
-    builder.add_edge("act", "reason")
+    builder.add_conditional_edges(
+        "act",
+        lambda s: after_act(s, max_steps),
+        {"synthesize": "synthesize", "reason": "reason"},
+    )
+    builder.add_edge("synthesize", END)
 
     return builder.compile(checkpointer=checkpointer)
 
@@ -303,7 +370,7 @@ def _build_initial_state(
     if existing_values and existing_values.get("messages"):
         return {
             "messages": [{"role": "user", "content": user_input}],
-            "step": existing_values.get("step", 0),
+            "step": 0,  # Novo turno: orçamento de steps limpo na retomada
             "action_context": ctx,
             "verbose": verbose,
             "model": model,
@@ -440,6 +507,8 @@ def run_detailed(
     incident_file: str | Path | None = None,
     title: str | None = None,
     seed_content: str | None = None,
+    db_path: str | Path = CHECKPOINT_DB_PATH,
+    max_steps: int = MAX_AGENT_STEPS,
 ) -> dict[str, Any]:
     """
     Executa um turno do agente e devolve detalhes completos:
@@ -474,33 +543,56 @@ def run_detailed(
         return graph.invoke(initial_state, config=config)
 
     if checkpointer is not None:
-        graph = build_graph(client, model, checkpointer=checkpointer)
+        graph = build_graph(client, model, checkpointer=checkpointer, max_steps=max_steps)
         final = _invoke(graph)
     elif thread_id is not None:
-        CHECKPOINT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with SqliteSaver.from_conn_string(str(CHECKPOINT_DB_PATH)) as saver:
-            graph = build_graph(client, model, checkpointer=saver)
+        target_db = Path(db_path)
+        target_db.parent.mkdir(parents=True, exist_ok=True)
+        with SqliteSaver.from_conn_string(str(target_db)) as saver:
+            graph = build_graph(client, model, checkpointer=saver, max_steps=max_steps)
             final = _invoke(graph)
     else:
-        graph = build_graph(client, model, checkpointer=None)
-        final = _invoke(graph)
+        graph = build_graph(client, model, checkpointer=None, max_steps=max_steps)
+        final = graph.invoke(
+            _build_initial_state(
+                user_input, system_prompt, ctx, verbose, model, None,
+                seed_content=seed_content,
+            ),
+            config=config,
+        )
 
     openai_messages = _to_openai_messages(final["messages"])
 
-    # Última mensagem de texto do assistente -> reply da API
+    # Limita a extração ao turno atual: mensagens a partir da última
+    # mensagem `role == "user"`. Isso evita misturar histórico de turnos
+    # anteriores com o resultado do turno que acabou de executar.
+    user_idx = None
+    for i in range(len(openai_messages) - 1, -1, -1):
+        if openai_messages[i].get("role") == "user":
+            user_idx = i
+            break
+    turn_messages = openai_messages[user_idx:] if user_idx is not None else openai_messages
+
+    # Última mensagem de texto do assistente do turno atual -> reply da API.
+    # Só considera mensagens assistant com content não vazio E sem tool_calls,
+    # para nunca retornar um preâmbulo intermediário de tool-calling.
     reply = ""
-    for msg in reversed(openai_messages):
-        if msg.get("role") == "assistant" and msg.get("content"):
+    for msg in reversed(turn_messages):
+        if (
+            msg.get("role") == "assistant"
+            and msg.get("content")
+            and not msg.get("tool_calls")
+        ):
             reply = msg["content"]
             break
 
     # Tool calls realizados neste turno, agrupados com os respectivos resultados.
     tool_results_by_id: dict[str, str] = {}
-    for m in openai_messages:
+    for m in turn_messages:
         if m.get("role") == "tool":
             tool_results_by_id[m.get("tool_call_id", "")] = m.get("content", "") or ""
     tool_calls_out: list[dict[str, Any]] = []
-    for m in openai_messages:
+    for m in turn_messages:
         if m.get("role") == "assistant" and m.get("tool_calls"):
             for tc in m["tool_calls"]:
                 tool_calls_out.append(
@@ -514,7 +606,7 @@ def run_detailed(
     # ---- Persistência de metadados da thread (chat_threads) ----
     if thread_id and checkpointer is None:
         new_title = title or (user_input[:60] + ("…" if len(user_input) > 60 else ""))
-        with _connect_chat_db(CHECKPOINT_DB_PATH) as conn:
+        with _connect_chat_db(db_path) as conn:
             _upsert_thread_metadata(
                 conn,
                 thread_id,
@@ -696,6 +788,241 @@ def get_thread(thread_id: str, db_path: str | Path = CHECKPOINT_DB_PATH) -> dict
     return {"thread": thread, "messages": messages}
 
 
+def _run_graph_self_test() -> None:
+    """Teste de regressão do grafo LangGraph sem LLM real.
+
+    Usa cliente OpenAI fake + SQLite temporário + tool dispatch monkeypatched.
+    Cobre:
+      - Cenário 1: MAX_AGENT_STEPS atingido -> act -> synthesize (resposta da síntese,
+        não o preâmbulo do step 1; zero tool_calls órfãos no checkpoint; a chamada de
+        síntese recebe `tools=None`, provando que node_synthesize executou de verdade).
+      - Cenário 2: Turno 1 atinge max_steps=2 (synthesize) e Turno 2 na mesma
+        thread com step=0 consegue chamar tool e retornar resposta final.
+    """
+    import tempfile
+    from pathlib import Path
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    # --- Fake OpenAI client (sem rede) ---
+    class FakeFn:
+        def __init__(self, name, args):
+            self.name = name
+            self.arguments = args
+
+    class FakeTC:
+        def __init__(self, tc_id, name, args):
+            self.id = tc_id
+            self.function = FakeFn(name, args)
+
+    class FakeMsg:
+        def __init__(self, content, tool_calls=None):
+            self.content = content
+            self.tool_calls = tool_calls or []
+
+    class FakeChoice:
+        def __init__(self, message):
+            self.message = message
+
+    class FakeResponse:
+        def __init__(self, message):
+            self.choices = [FakeChoice(message)]
+
+    class FakeCompletions:
+        def __init__(self, sequence):
+            self.seq = list(sequence)
+
+        def create(self, model, messages, tools=None, tool_choice="auto", temperature=0.2):
+            # Registra se a chamada recebeu tools ou nao (para assert de synthesize)
+            self.last_tools = tools
+            if not self.seq:
+                raise RuntimeError("NO MORE FAKE RESPONSES")
+            return FakeResponse(self.seq.pop(0))
+
+    class FakeChat:
+        def __init__(self, completions):
+            self.completions = completions
+
+    class FakeClient:
+        def __init__(self, sequence):
+            if isinstance(sequence, FakeCompletions):
+                self.chat = FakeChat(sequence)
+            else:
+                self.chat = FakeChat(FakeCompletions(sequence))
+
+    # Fake tool dispatch
+    fake_tool_results = {
+        "get_state_statistics": '{"states": [{"state": 1, "delta_pct": 70.5}]}',
+        "get_recent_cycles": '{"transitions": []}',
+    }
+
+    def fake_dispatch(name, arguments):
+        return fake_tool_results.get(name, '{"ok": true}')
+
+    def _tc_ids(messages) -> set:
+        ids = set()
+        for m in messages:
+            role = (
+                m.get("role") if isinstance(m, dict)
+                else getattr(m, "role", None) or getattr(m, "type", None)
+            )
+            if role in ("assistant", "ai"):
+                tcs = m.get("tool_calls") if isinstance(m, dict) else getattr(m, "tool_calls", None)
+                for tc in tcs or []:
+                    tc_id = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", "")
+                    ids.add(tc_id)
+        return ids
+
+    def _tool_result_ids(messages) -> set:
+        ids = set()
+        for m in messages:
+            role = (
+                m.get("role") if isinstance(m, dict)
+                else getattr(m, "role", None) or getattr(m, "type", None)
+            )
+            if role == "tool":
+                tc_id = m.get("tool_call_id") if isinstance(m, dict) else getattr(m, "tool_call_id", "")
+                ids.add(tc_id)
+        return ids
+
+    print("=== Teste de regressão do grafo LangGraph (sem LLM real) ===")
+
+    # ------------------------------------------------------------------
+    # Cenário 1: max_steps=2 -> reason(act) -> reason(act) -> synthesize
+    # ------------------------------------------------------------------
+    seq1 = [
+        FakeMsg("I'll start by gathering...", [FakeTC("tc_1", "get_state_statistics", {})]),
+        FakeMsg("", [FakeTC("tc_2", "get_recent_cycles", {})]),
+        FakeMsg("## Diagnóstico Final Sintetizado"),
+    ]
+
+    completions1 = FakeCompletions(seq1)
+
+    # Monkeypatch direto do namespace do módulo (funciona quando rodado como __main__)
+    orig_build_client = globals()["build_client"]
+    orig_dispatch = globals()["_dispatch"]
+    globals()["build_client"] = lambda: (FakeClient(completions1), "fake-model")
+    globals()["_dispatch"] = fake_dispatch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "graph_test.sqlite"
+        try:
+            r1 = run_detailed(
+                "Qual o desempenho da estacao?",
+                mode="interactive",
+                actor="acp_agent",
+                thread_id="graph-test-1",
+                checkpointer=None,
+                db_path=db_path,
+                max_steps=2,
+            )
+        finally:
+            globals()["build_client"] = orig_build_client
+            globals()["_dispatch"] = orig_dispatch
+
+        # Validacao: zero tool_calls órfãos no checkpoint (dentro do tmp dir)
+        with SqliteSaver.from_conn_string(str(db_path)) as saver:
+            cp = saver.get({"configurable": {"thread_id": "graph-test-1"}})
+            msgs = list(cp.get("channel_values", {}).get("messages", []) or [])
+            assert _tc_ids(msgs) == _tool_result_ids(msgs), (
+                f"tool_calls órfãos no checkpoint: {_tc_ids(msgs) - _tool_result_ids(msgs)}"
+            )
+            # A síntese final foi persistida no checkpoint
+            last = msgs[-1] if msgs else None
+            last_role = (
+                last.get("role") if isinstance(last, dict)
+                else getattr(last, "role", None) or getattr(last, "type", None)
+            )
+            last_content = (
+                last.get("content") if isinstance(last, dict)
+                else getattr(last, "content", "")
+            )
+            assert last_role in ("assistant", "ai") and "Diagnóstico Final Sintetizado" in str(last_content), (
+                f"última mensagem do checkpoint não é a síntese: {last!r}"
+            )
+
+    # Validacao: reply deve ser a síntese, NAO o preâmbulo do step 1
+    assert r1["reply"] == "## Diagnóstico Final Sintetizado", (
+        f"reply inesperado (esperado síntese): {r1['reply']!r}"
+    )
+
+    # Validacao: a 3a chamada do cliente (synthesize) recebeu tools=None
+    assert completions1.last_tools is None, (
+        f"node_synthesize nao chamou com tools=None: last_tools={completions1.last_tools}"
+    )
+
+    print("  [1/2] Cenario 1: MAX_AGENT_STEPS -> act -> synthesize            (PASS)")
+
+    # ------------------------------------------------------------------
+    # Cenário 2: Turno 1 atinge max_steps=2 (synthesize) e Turno 2 na mesma
+    # thread com step=0 consegue chamar tool e retornar resposta final.
+    # ------------------------------------------------------------------
+    # Turno 1: atinge max_steps=2 (dispara synthesize)
+    seq2a = [
+        FakeMsg("Analise o ciclo", [FakeTC("tc_3", "get_state_statistics", {})]),
+        FakeMsg("", [FakeTC("tc_4", "get_recent_cycles", {})]),
+        FakeMsg("## Síntese do Turno 1"),
+    ]
+    completions2a = FakeCompletions(seq2a)
+
+    orig_build_client = globals()["build_client"]
+    orig_dispatch = globals()["_dispatch"]
+    globals()["build_client"] = lambda: (FakeClient(completions2a), "fake-model")
+    globals()["_dispatch"] = fake_dispatch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "graph_test2.sqlite"
+        try:
+            r2a = run_detailed(
+                "Primeira mensagem",
+                mode="interactive",
+                actor="acp_agent",
+                thread_id="graph-test-2",
+                checkpointer=None,
+                db_path=db_path,
+                max_steps=2,
+            )
+        finally:
+            globals()["build_client"] = orig_build_client
+            globals()["_dispatch"] = orig_dispatch
+
+        # Turno 2 na mesma thread: step resetado para 0, consegue chamar tool
+        seq2b = [
+            FakeMsg("E os detalhes?", [FakeTC("tc_5", "get_state_statistics", {})]),
+            FakeMsg("Detalhes analisados com sucesso."),
+        ]
+        completions2b = FakeCompletions(seq2b)
+
+        globals()["build_client"] = lambda: (FakeClient(completions2b), "fake-model")
+        try:
+            r2b = run_detailed(
+                "Segunda mensagem",
+                mode="interactive",
+                actor="acp_agent",
+                thread_id="graph-test-2",
+                checkpointer=None,
+                db_path=db_path,
+                max_steps=2,
+            )
+        finally:
+            globals()["build_client"] = orig_build_client
+            globals()["_dispatch"] = orig_dispatch
+
+    # Validacao: turno 1 disparou synthesize (nao retornou preambulo)
+    assert r2a["reply"] == "## Síntese do Turno 1", (
+        f"turno 1 reply inesperado (esperado síntese): {r2a['reply']!r}"
+    )
+
+    # Validacao: turno 2 conseguiu chamar tool e retornar resposta final
+    # (prova que step foi zerado para 0 apos estourar o limite no turno 1)
+    assert r2b["reply"] == "Detalhes analisados com sucesso.", (
+        f"turno 2 reply inesperado: {r2b['reply']!r}"
+    )
+    assert len(r2b["tool_calls"]) == 1, f"turno 2 tool_calls inesperado: {r2b['tool_calls']}"
+    assert r2b["tool_calls"][0]["name"] == "get_state_statistics", r2b["tool_calls"]
+
+    print("  [2/2] Cenario 2: Retomada com step resetado para 0               (PASS)")
+    print("\nTodos os testes de regressão do grafo passaram.")
 if __name__ == "__main__":
     import argparse
     import uuid
@@ -704,7 +1031,16 @@ if __name__ == "__main__":
     parser.add_argument("prompt", nargs="?", help="Optional single prompt (interactive chat if omitted)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Print full JSON returned by each tool")
     parser.add_argument("--thread", help="Thread ID para memória persistente (checkpointer)")
+    parser.add_argument(
+        "--test-graph",
+        action="store_true",
+        help="Rede de teste de regressão do grafo LangGraph sem LLM real (fake client + SQLite temporário)",
+    )
     args = parser.parse_args()
+
+    if args.test_graph:
+        _run_graph_self_test()
+        raise SystemExit(0)
 
     # Modo pergunta única: executa uma vez e encerra (sem checkpointer, não salva)
     if args.prompt:
@@ -758,3 +1094,5 @@ if __name__ == "__main__":
         )
 
         print(f"\nAgent >\n{answer}\n")
+
+

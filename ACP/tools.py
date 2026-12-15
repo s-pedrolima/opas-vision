@@ -629,7 +629,7 @@ def _parse_incident_markdown(path: Path) -> dict[str, Any]:
         re.MULTILINE,
     )
     incident_id_match = re.search(
-        r"\*\*Incident ID:\*\*\s*(.+?)\s*$",
+        r"\*\*Incident ID:\*\*\s*`?([^`\n]+?)`?\s*$",
         text,
         re.MULTILINE,
     )

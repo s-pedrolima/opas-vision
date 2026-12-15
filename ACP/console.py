@@ -577,10 +577,11 @@ def create_app(
         for path in sorted(incidents_dir.glob("*.md")):
             if path.stem == stem:
                 return path, _parse_incident_markdown(path)
-        # 3. nome de arquivo direto
-        direct = incidents_dir / f"{incident_id}.md"
-        if direct.exists():
-            return direct, _parse_incident_markdown(direct)
+        # 3. nome de arquivo direto (protegido contra path traversal)
+        if "/" not in incident_id and "\\" not in incident_id and ".." not in incident_id:
+            direct = (incidents_dir / f"{incident_id}.md").resolve()
+            if direct.exists() and direct.parent == incidents_dir.resolve():
+                return direct, _parse_incident_markdown(direct)
         return None, None
 
     def _thread_meta(thread_id: str) -> dict[str, Any] | None:
@@ -614,11 +615,12 @@ def create_app(
             seeded_from_markdown = False
         else:
             seeded_from_markdown = True
-            # Preview: conteúdo do .md como primeira mensagem (não se semeia ainda)
+            # Preview: conteúdo do .md como diagnóstico inicial do assistente (não semeia ainda)
             messages = [
                 {
-                    "role": "user",
+                    "role": "assistant",
                     "content": incident_file.read_text(encoding="utf-8", errors="replace"),
+                    "tool_calls": [],
                 }
             ]
         return {
@@ -664,18 +666,21 @@ def create_app(
             thread_id = f"session-{uuid.uuid4().hex[:12]}"
             title = message[:60]
 
-        result = runner(
-            message,
-            thread_id=thread_id,
-            mode="interactive",
-            actor=operator,
-            source="console",
-            visible_in_console=True,
-            incident_id=inc_id,
-            incident_file=inc_file_path,
-            title=title,
-            seed_content=seed_content,
-        )
+        runner_kwargs: dict[str, Any] = {
+            "thread_id": thread_id,
+            "mode": "interactive",
+            "actor": operator,
+            "source": "console",
+            "visible_in_console": True,
+            "incident_id": inc_id,
+            "incident_file": inc_file_path,
+            "title": title,
+            "seed_content": seed_content,
+        }
+        if chat_runner is None:
+            runner_kwargs["db_path"] = chat_db
+
+        result = await asyncio.to_thread(runner, message, **runner_kwargs)
 
         # Garante metadados da thread visiveis no console: o run_detailed grava
         # quando eh o runner real; um runner substituto (testes sem LLM) nao grava.

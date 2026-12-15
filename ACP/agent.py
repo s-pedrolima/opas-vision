@@ -116,6 +116,12 @@ Regras obrigatórias de conduta:
    - **Veracidade:** NUNCA afirme que uma ação foi executada ou enfileirada sem
      verificar o campo `status` retornado pela tool (`CREATED`/`EXECUTED` vs.
      `BLOCKED_BY_INTERLOCK`/`DENIED_BY_HUMAN`/`PENDING_HUMAN_APPROVAL`/`TIMEOUT_REACHED`).
+7. Limite de consultas de ferramentas por turno (`MAX_AGENT_STEPS`, atualmente 10 rodadas):
+   você dispõe de um orçamento limitado de chamadas de tool por turno do usuário.
+   Colete todas as leituras necessárias em paralelo sempre que possível e NÃO faça
+   polling (consultas repetidas em loop esperando a máquina mudar de estado). Ao
+   atingir o limite, o grafo produz automaticamente uma síntese final com base nas
+   evidências já coletadas — não insista em chamar mais ferramentas.
 """.strip()
 
 INTERACTIVE_MODE_PROMPT = """

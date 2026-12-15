@@ -1627,7 +1627,7 @@ function renderAiThreads() {
           </div>
           <div class="master-row-title">${esc(t.title || "Sem título")}</div>
           <div class="master-row-meta mono">
-            ${esc(t.thread_id)} · ${msgCount} mensagem${msgCount === 1 ? "" : "s"}${t.incident_id ? ` · ${esc(t.incident_id)}` : ""}
+            ${esc(t.thread_id)} · ${msgCount} mensagem${msgCount === 1 ? "" : "s"}${t.incident_id && t.incident_id !== t.thread_id ? ` · ${esc(t.incident_id)}` : ""}
           </div>
         </button>
       `;
@@ -1671,7 +1671,7 @@ function displayAiThread(thread, messages) {
 function renderAiChatHeader(thread) {
   document.getElementById("aiChatTitle").textContent = thread.title || (thread.incident_meta ? humanizeSlug(thread.incident_meta.kind) : null) || thread.thread_id || "Conversa";
   const metaParts = [thread.thread_id || "—"];
-  if (thread.incident_id) metaParts.push(`incidente ${thread.incident_id}`);
+  if (thread.incident_id && thread.incident_id !== thread.thread_id) metaParts.push(`incidente ${thread.incident_id}`);
   document.getElementById("aiChatMeta").textContent = metaParts.join(" · ");
 
   const badge = document.getElementById("aiIncidentBadge");

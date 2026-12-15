@@ -700,7 +700,7 @@ def run_detailed(
                 incident_id=incident_id,
                 incident_file=str(incident_file) if incident_file else None,
                 visible_in_console=visible_in_console,
-                message_count=len(openai_messages),
+                message_count=len(_normalize_ui_messages(openai_messages)),
             )
 
     return {
@@ -809,7 +809,15 @@ def list_visible_threads(db_path: str | Path = CHECKPOINT_DB_PATH) -> list[dict[
             """
         )
         rows = cur.fetchall()
-        return [dict(r) for r in rows]
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        cp_msgs = _load_checkpoint_messages(db_path, item["thread_id"])
+        if cp_msgs:
+            item["message_count"] = len(_normalize_ui_messages(cp_msgs))
+        items.append(item)
+    return items
 
 
 def _normalize_ui_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -835,20 +843,28 @@ def _normalize_ui_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
         role = role_map.get(str(role), str(role)) if role else "user"
         if role == "system":
             continue
-        content = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "") or ""
+        content = (m.get("content") if isinstance(m, dict) else getattr(m, "content", None)) or ""
         if role == "assistant":
-            entry: dict[str, Any] = {"role": "assistant", "content": content}
-            tcs = m.get("tool_calls") if isinstance(m, dict) else getattr(m, "tool_calls", None) or []
-            if tcs:
-                entry["tool_calls"] = [
-                    {
-                        "name": _tc_name(tc),
-                        "arguments": _tc_args(tc),
-                        "result": tool_results_by_id.get(_tc_id(tc), ""),
-                    }
-                    for tc in tcs
-                ]
-            out.append(entry)
+            tcs = (m.get("tool_calls") if isinstance(m, dict) else getattr(m, "tool_calls", None)) or []
+            norm_tcs = [
+                {
+                    "name": _tc_name(tc),
+                    "arguments": _tc_args(tc),
+                    "result": tool_results_by_id.get(_tc_id(tc), ""),
+                }
+                for tc in tcs
+            ]
+            if out and out[-1].get("role") == "assistant":
+                prev = out[-1]
+                if content:
+                    prev["content"] = f"{prev['content']}\n\n{content}" if prev.get("content") else content
+                if norm_tcs:
+                    prev.setdefault("tool_calls", []).extend(norm_tcs)
+            else:
+                entry: dict[str, Any] = {"role": "assistant", "content": content}
+                if norm_tcs:
+                    entry["tool_calls"] = norm_tcs
+                out.append(entry)
         elif role == "user":
             out.append({"role": "user", "content": content})
         elif role == "tool":
@@ -1025,6 +1041,35 @@ def _run_graph_self_test() -> None:
             assert last_role in ("assistant", "ai") and "Diagnóstico Final Sintetizado" in str(last_content), (
                 f"última mensagem do checkpoint não é a síntese: {last!r}"
             )
+
+        # Validacao: message_count normalizado (sem system/tool, assistant agrupado) e recalculado em list_visible_threads
+        ui_msgs = _normalize_ui_messages(r1["messages"])
+        expected_ui_count = len(ui_msgs)
+        assert expected_ui_count == 2, (
+            f"esperava 2 mensagens visiveis (1 user + 1 assistant agrupado), got {expected_ui_count}: {ui_msgs}"
+        )
+        assert ui_msgs[0]["role"] == "user" and ui_msgs[1]["role"] == "assistant", ui_msgs
+        assert len(ui_msgs[1].get("tool_calls") or []) == 2, (
+            f"esperava 2 tool_calls agrupados na bolha do assistente: {ui_msgs[1]}"
+        )
+        with _connect_chat_db(db_path) as conn:
+            row = conn.execute(
+                "SELECT message_count FROM chat_threads WHERE thread_id = ?",
+                ("graph-test-1",),
+            ).fetchone()
+            assert row is not None and row["message_count"] == expected_ui_count, (
+                f"message_count salvo inesperado: {dict(row) if row else None} vs {expected_ui_count}"
+            )
+            # Simula thread legada com contagem bruta incorreta e torna visivel no console
+            conn.execute(
+                "UPDATE chat_threads SET visible_in_console = 1, message_count = 99 WHERE thread_id = ?",
+                ("graph-test-1",),
+            )
+            conn.commit()
+        visible = list_visible_threads(db_path)
+        assert len(visible) == 1 and visible[0]["message_count"] == expected_ui_count, (
+            f"list_visible_threads nao recalculou message_count do checkpoint: {visible}"
+        )
 
     # Validacao: reply deve ser a síntese, NAO o preâmbulo do step 1
     assert r1["reply"] == "## Diagnóstico Final Sintetizado", (

@@ -59,6 +59,7 @@ try:
     from ACP.agent_lg import (
         CHECKPOINT_DB_PATH,
         _connect_chat_db,
+        _normalize_ui_messages,
         _upsert_thread_metadata,
         get_thread,
         list_visible_threads,
@@ -89,6 +90,7 @@ except ImportError:
     from agent_lg import (
         CHECKPOINT_DB_PATH,
         _connect_chat_db,
+        _normalize_ui_messages,
         _upsert_thread_metadata,
         get_thread,
         list_visible_threads,
@@ -700,7 +702,7 @@ def create_app(
                 incident_id=inc_id,
                 incident_file=str(inc_file_path) if inc_file_path else None,
                 visible_in_console=True,
-                message_count=len(result.get("messages", []) or []),
+                message_count=len(_normalize_ui_messages(result.get("messages", []) or [])),
             )
 
         thread = _thread_meta(result["thread_id"]) or {}

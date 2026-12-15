@@ -98,6 +98,18 @@
           </span>
           <span id="navBadgeAudit" class="nav-count mono hidden">0</span>
         </button>
+
+        <button class="nav-item" data-view="ai-agent" type="button">
+          <span class="nav-item-lead">
+            <span class="nav-active-swatch" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />
+              <path d="M10 14.5v-3M7 11.5l3 3 3-3" />
+            </svg>
+            <span>AI Agent</span>
+          </span>
+          <span id="navBadgeChats" class="nav-count mono hidden">0</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -522,6 +534,93 @@
             </table>
           </div>
         </section>
+      </section>
+
+      <!-- VIEW 6: AI AGENT (MASTER-DETAIL CHAT) -->
+      <section id="view-ai-agent" class="view" aria-labelledby="aiAgentHeading">
+        <header class="page-header">
+          <div class="page-header-copy">
+            <h1 id="aiAgentHeading">AI Agent</h1>
+            <p class="page-sub">Conversas de diagnóstico com o agente operacional. Inicie uma nova thread ou retome um incidente existente.</p>
+          </div>
+          <div class="header-actions">
+            <button id="aiNewChatBtn" class="btn btn-primary" type="button">New Chat</button>
+            <button id="aiResumeIncidentBtn" class="btn btn-secondary" type="button">Resume Incident</button>
+          </div>
+        </header>
+
+        <div class="master-detail ai-master-detail">
+          <!-- Master pane: Chat History -->
+          <section class="sheet master-pane" aria-label="Chat History">
+            <div class="sheet-head">
+              <span class="sheet-head-title">Conversas</span>
+              <span id="aiThreadsCount" class="sheet-head-legend mono">0</span>
+            </div>
+            <div id="aiThreadsList" class="master-list">
+              <div class="empty-pane">Nenhuma conversa ainda. Use "New Chat" ou retome um incidente para começar.</div>
+            </div>
+          </section>
+
+          <!-- Detail pane: Chat Workspace -->
+          <section class="sheet detail-pane ai-detail-pane" aria-label="Chat Workspace">
+            <div class="ai-chat-bar">
+              <div class="ai-chat-bar-copy">
+                <h2 id="aiChatTitle" class="ai-chat-title">Sem conversa selecionada</h2>
+                <p id="aiChatMeta" class="ai-chat-meta mono">Selecione uma conversa ou retome um incidente.</p>
+              </div>
+              <span id="aiIncidentBadge" class="pill pill-neutral hidden mono">INCIDENT</span>
+            </div>
+
+            <div class="ai-chat-wrap">
+              <div id="aiIncidentNotice" class="ai-notice hidden">
+                <p class="muted">Aviso: este incidente ainda não está salvo no histórico do console; será registrado ao enviar a primeira mensagem.</p>
+              </div>
+
+              <!-- Modo New Chat -->
+              <div id="aiNewChatView" class="ai-view hidden">
+                <div class="ai-empty ai-empty-new">
+                  <p class="muted">Sem mensagens ainda. Escreva abaixo para iniciar uma nova conversa com o agente.</p>
+                </div>
+              </div>
+
+              <!-- Modo Resume Incident (lista dedicada de incidentes) -->
+              <div id="aiResumeView" class="ai-view hidden">
+                <div class="ai-resume-head">
+                  <span class="mono muted-sm" style="font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;">Resume from Incident</span>
+                  <span id="aiResumeCount" class="mono muted-sm">0 incidentes</span>
+                </div>
+                <div class="ai-search">
+                  <input id="aiIncidentSearch" type="text" class="note-input" placeholder="Buscar por incident_id, tipo, ativo, data ou gatilho..." aria-label="Buscar incidente" />
+                  <button id="aiIncidentGoBtn" class="btn btn-sm btn-secondary" type="button">Abrir</button>
+                </div>
+                <div id="aiResumeList" class="ai-resume-list" role="listbox"></div>
+                <div id="aiResumeEmpty" class="ai-empty hidden">
+                  <p class="muted">Nenhum incidente corresponde ao filtro.</p>
+                </div>
+              </div>
+
+              <!-- Modo chat (mensagens) -->
+              <div id="aiMessagesWrap" class="ai-view ai-messages-wrap hidden">
+                <div id="aiMessages" class="ai-messages" role="log" aria-label="Mensagens do chat"></div>
+                <div id="aiSendingStatus" class="ai-status hidden" role="status" aria-live="polite">
+                  <span class="ai-spinner" aria-hidden="true"></span>
+                  <span class="mono muted-sm">Agent investigating...</span>
+                </div>
+              </div>
+
+              <!-- Estado vazio de uma thread existente sem mensagens -->
+              <div id="aiEmptyChat" class="ai-view ai-empty hidden">
+                <p class="muted">Sem mensagens ainda. Escreva abaixo para iniciar a conversa com o agente.</p>
+              </div>
+            </div>
+
+            <!-- Composer (somente visível em modo chat) -->
+            <div id="aiComposerWrap" class="ai-composer-wrap hidden">
+              <textarea id="aiComposer" class="ai-composer-input" rows="2" placeholder="Escreva uma mensagem para o agente... (Enter envia · Shift+Enter quebra linha)" aria-label="Mensagem para o agente"></textarea>
+              <button id="aiSendBtn" class="btn btn-primary ai-send-btn" type="button" disabled>Send</button>
+            </div>
+          </section>
+        </div>
       </section>
     </main>
   </div>

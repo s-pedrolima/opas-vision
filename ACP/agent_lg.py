@@ -511,18 +511,27 @@ def _upsert_thread_metadata(
     conn: sqlite3.Connection,
     thread_id: str,
     *,
-    title: str,
+    title: str | None,
     source: str,
     incident_id: str | None = None,
     incident_file: str | None = None,
     visible_in_console: bool | None = None,
     message_count: int | None = None,
     touch_updated_at: bool = True,
+    overwrite_title: bool = False,
 ) -> None:
-    """Insere ou atualiza a linha de metadados de uma thread em chat_threads."""
+    """Insere ou atualiza a linha de metadados de uma thread em chat_threads.
+
+    Em threads existentes, preserva o `title` já salvo no banco, atualizando-o
+    apenas se estiver vazio ou quando `overwrite_title=True`.
+    """
     now = _iso_now()
-    row = conn.execute("SELECT thread_id FROM chat_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+    row = conn.execute(
+        "SELECT thread_id, title FROM chat_threads WHERE thread_id = ?",
+        (thread_id,),
+    ).fetchone()
     if row is None:
+        safe_title = (title or "").strip() or thread_id
         conn.execute(
             """
             INSERT INTO chat_threads
@@ -532,7 +541,7 @@ def _upsert_thread_metadata(
             """,
             (
                 thread_id,
-                title,
+                safe_title,
                 source,
                 incident_id,
                 incident_file,
@@ -543,11 +552,12 @@ def _upsert_thread_metadata(
             ),
         )
     else:
+        existing_title = (row["title"] or "").strip()
         sets: list[str] = []
         params: list[Any] = []
-        if title is not None:
+        if title is not None and title.strip() and (not existing_title or overwrite_title):
             sets.append("title = ?")
-            params.append(title)
+            params.append(title.strip())
         if source is not None:
             sets.append("source = ?")
             params.append(source)
@@ -1193,6 +1203,25 @@ def _run_graph_self_test() -> None:
         finally:
             globals()["build_client"] = orig_build_client
             globals()["_dispatch"] = orig_dispatch
+
+        # Regressão: o título da thread deve permanecer o da 1ª mensagem após o Turno 2
+        saved_thread = get_thread("graph-test-2", db_path)
+        assert saved_thread is not None and saved_thread["thread"]["title"] == "Primeira mensagem", (
+            f"título da thread foi sobrescrito no Turno 2: {saved_thread}"
+        )
+        # overwrite_title=True permite atualização explícita do título
+        with _connect_chat_db(db_path) as conn:
+            _upsert_thread_metadata(
+                conn,
+                "graph-test-2",
+                title="Título atualizado manualmente",
+                source="console",
+                overwrite_title=True,
+            )
+        updated_thread = get_thread("graph-test-2", db_path)
+        assert updated_thread is not None and updated_thread["thread"]["title"] == "Título atualizado manualmente", (
+            f"overwrite_title=True não atualizou o título: {updated_thread}"
+        )
 
     # Validacao: turno 1 disparou synthesize (nao retornou preambulo)
     assert r2a["reply"] == "## Síntese do Turno 1", (

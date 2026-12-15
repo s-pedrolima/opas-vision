@@ -1178,15 +1178,19 @@ def _run_api_self_test() -> None:
             assert threads["items"][0]["visible_in_console"] == 1, threads
             print("  [11/14] GET /api/chat/threads lista threads visíveis             (PASS)")
 
-            # 12. Retomada de thread existente garante visible_in_console = 1
+            # 12. Retomada de thread existente garante visible_in_console = 1 e preserva título original
             code, posted2 = _http_request(
                 base_url, "POST", "/api/chat/messages",
                 {"message": "E o ciclo de soldagem?", "thread_id": session_thread_id, "operator": "pedro"},
             )
             assert code == 200 and posted2["thread_id"] == session_thread_id, (code, posted2)
             assert posted2["thread"]["visible_in_console"] == 1, posted2
+            assert posted2["thread"]["title"] == "Qual o estado da Base_Up agora?", posted2
             assert runner_calls[-1]["thread_id"] == session_thread_id
-            print("  [12/14] POST /api/chat/messages retoma thread existente          (PASS)")
+            code, fetched_thread = _http_request(base_url, "GET", f"/api/chat/threads/{session_thread_id}")
+            assert code == 200, (code, fetched_thread)
+            assert fetched_thread["thread"]["title"] == "Qual o estado da Base_Up agora?", fetched_thread
+            print("  [12/14] POST /api/chat/messages retoma thread + preserva titulo  (PASS)")
 
             # 13. Thread do watcher (source=watcher, visible=0) fica oculta até o console nela
             now_iso = _now_utc_iso()

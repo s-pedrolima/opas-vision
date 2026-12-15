@@ -1804,25 +1804,49 @@ function appendAiUserMessage(text) {
   `
   );
   container.scrollTop = container.scrollHeight;
+  return container.lastElementChild;
 }
 
-async function handleAiSend() {
+async function sendAiMessageText(text, existingFailedEl = null) {
+  const container = document.getElementById("aiMessages");
+  const wrap = document.getElementById("aiMessagesWrap");
+  const empty = document.getElementById("aiEmptyChat");
+
+  let userEl = existingFailedEl;
+  if (!userEl) {
+    wrap.classList.remove("hidden");
+    empty.classList.add("hidden");
+    container.insertAdjacentHTML(
+      "beforeend",
+      `
+      <div class="ai-message user">
+        <div class="ai-avatar">U</div>
+        <div>
+          <div class="ai-bubble user">
+            <div class="ai-content"><p>${esc(text)}</p></div>
+          </div>
+          <div class="ai-message-meta mono">Operador</div>
+        </div>
+      </div>
+    `
+    );
+    userEl = container.lastElementChild;
+  }
+
   const input = document.getElementById("aiComposer");
-  const text = (input.value || "").trim();
-  if (!text || state.aiAgent.sending) return;
+  const btn = document.getElementById("aiSendBtn");
 
   const threadId = state.aiAgent.activeThreadId || null;
   const incidentId = state.aiAgent.activeIncidentId || null;
 
   input.disabled = true;
-  document.getElementById("aiSendBtn").disabled = true;
+  btn.disabled = true;
   setAiSending(true);
   input.value = "";
 
   document.getElementById("aiNewChatView").classList.add("hidden");
   document.getElementById("aiEmptyChat").classList.add("hidden");
   document.getElementById("aiMessagesWrap").classList.remove("hidden");
-  appendAiUserMessage(text);
 
   try {
     const res = await fetchJson("/api/chat/messages", {
@@ -1851,12 +1875,46 @@ async function handleAiSend() {
     await openAiThread(state.aiAgent.activeThreadId);
   } catch (err) {
     showFeedback("error", `Não foi possível enviar a mensagem: ${err.message}`);
-    input.value = text;
+
+    userEl.classList.add("ai-message-failed");
+    const errorBar = document.createElement("div");
+    errorBar.className = "ai-message-error-bar";
+    errorBar.innerHTML = `
+      <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.2 17 15.8H3L10 3.2Z" /><path d="M10 8v3.5M10 13.8h.01" stroke-linecap="square" /></svg>
+      <span class="mono"><strong>Falha ao enviar</strong></span>
+      <span class="mono muted-sm">${esc(err.message)}</span>
+      <button class="btn btn-sm btn-primary ai-retry-btn" type="button">Tentar novamente</button>
+      <button class="btn btn-sm btn-secondary ai-cancel-btn" type="button">Cancelar</button>
+    `;
+    userEl.querySelector(".ai-content").after(errorBar);
+
+    const retryBtn = errorBar.querySelector(".ai-retry-btn");
+    const cancelBtn = errorBar.querySelector(".ai-cancel-btn");
+    retryBtn.addEventListener("click", () => {
+      errorBar.remove();
+      userEl.classList.remove("ai-message-failed");
+      sendAiMessageText(text, userEl);
+    });
+    cancelBtn.addEventListener("click", () => {
+      userEl.remove();
+      const msgsEl = document.getElementById("aiMessages");
+      if (!msgsEl.hasChildNodes() && !state.aiAgent.activeThreadId) {
+        document.getElementById("aiMessagesWrap").classList.add("hidden");
+        document.getElementById("aiNewChatView").classList.remove("hidden");
+      }
+    });
   } finally {
     input.disabled = false;
     setAiSending(false);
     if (!state.aiAgent.sending) input.focus();
   }
+}
+
+async function handleAiSend() {
+  const input = document.getElementById("aiComposer");
+  const text = (input.value || "").trim();
+  if (!text || state.aiAgent.sending) return;
+  await sendAiMessageText(text);
 }
 
 function handleAiNewChat() {

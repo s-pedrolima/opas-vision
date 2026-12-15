@@ -3077,3 +3077,45 @@ a {
 .ai-notice p {
   margin: 0;
 }
+
+/* Mensagem com falha de envio */
+.ai-message-failed .ai-bubble.user {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
+.ai-message-error-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--ink-primary);
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ai-message-error-bar svg {
+  flex-shrink: 0;
+  color: var(--danger);
+}
+
+.ai-message-error-bar strong {
+  color: var(--danger);
+}
+
+.ai-message-error-bar .muted-sm {
+  color: var(--ink-muted);
+}
+
+.ai-message-error-bar .btn-sm {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.ai-message-error-bar .btn-sm + .btn-sm {
+  margin-left: 6px;
+}

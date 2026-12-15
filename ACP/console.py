@@ -680,10 +680,17 @@ def create_app(
         if chat_runner is None:
             runner_kwargs["db_path"] = chat_db
 
-        result = await asyncio.to_thread(runner, message, **runner_kwargs)
+        try:
+            result = await asyncio.to_thread(runner, message, **runner_kwargs)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logging.exception("Chat execution failed for thread_id=%s", thread_id)
+            raise HTTPException(status_code=502, detail=f"Agent execution failed: {exc}")
 
         # Garante metadados da thread visiveis no console: o run_detailed grava
         # quando eh o runner real; um runner substituto (testes sem LLM) nao grava.
+        # Nao executa se o runner falhou (HTTPException ja foi propagado acima).
         with _connect_chat_db(chat_db) as conn:
             _upsert_thread_metadata(
                 conn,

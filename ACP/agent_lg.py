@@ -124,28 +124,113 @@ def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     retomadas multi-turno com tool calls funcionem sem erro, e mapeia corretamente
     papéis LangChain (`human`->`user`, `ai`->`assistant`, `tool`->`tool`,
     `system`->`system`).
+
+    Sanitização defensiva contra `tool_calls` órfãos (checkpoints antigos ou
+    corrompidos gerados antes da correção de `node_synthesize`):
+      - Coleta todos os `tool_call_id` de mensagens `role == "tool"`.
+      - Em mensagens `role == "assistant"` com `tool_calls`, mantém apenas os
+        cujos `id` estejam no conjunto de respondidos.
+      - Se nenhum `tool_call` sobrar, não inclui a chave `"tool_calls"`; se
+        `content` também estiver vazio, omite a mensagem stub vazia.
+      - Omiti mensagens `role == "tool"` órfãs cujo `tool_call_id` não corresponda
+        a nenhum `tool_call` mantido, evitando rejeição do histórico pela API
+        OpenAI-compatible.
     """
     role_map = {"human": "user", "ai": "assistant", "tool": "tool", "system": "system"}
+
+    def _role_of(m: Any) -> str:
+        if isinstance(m, dict):
+            raw = m.get("role", "user")
+        else:
+            raw = getattr(m, "role", None) or getattr(m, "type", "user")
+        return role_map.get(str(raw), str(raw))
+
+    def _content_of(m: Any) -> str:
+        if isinstance(m, dict):
+            return m.get("content")
+        return getattr(m, "content", "")
+
+    def _tool_calls_of(m: Any) -> list[Any]:
+        if isinstance(m, dict):
+            return m.get("tool_calls") or []
+        return getattr(m, "tool_calls", []) or []
+
+    def _tool_call_id_of(m: Any) -> str | None:
+        if isinstance(m, dict):
+            return m.get("tool_call_id")
+        return getattr(m, "tool_call_id", None)
+
+    # 1. Quais tool_call_id foram respondidos (mensagens role == "tool")?
+    responded_tool_call_ids: set[str] = set()
+    for m in messages:
+        if _role_of(m) == "tool":
+            tc_id = _tool_call_id_of(m)
+            if tc_id:
+                responded_tool_call_ids.add(str(tc_id))
+
+    # 2. Quais tool_calls de assistant foram respondidos?
+    kept_tool_call_ids: set[str] = set()
+    for m in messages:
+        if _role_of(m) == "assistant":
+            for tc in _tool_calls_of(m):
+                tc_id = _tc_id(tc)
+                if tc_id and str(tc_id) in responded_tool_call_ids:
+                    kept_tool_call_ids.add(str(tc_id))
+
+    # 3. Constrói a lista de saída, filtrando órfãos.
     out: list[dict[str, Any]] = []
     for m in messages:
-        if isinstance(m, dict):
-            role = m.get("role", "user")
-            content = m.get("content")
-            tool_calls = m.get("tool_calls")
-            tool_call_id = m.get("tool_call_id")
-        else:
-            # Objetos LangChain (HumanMessage, AIMessage, ToolMessage, SystemMessage)
-            role = getattr(m, "role", None) or getattr(m, "type", "user")
-            content = getattr(m, "content", "")
-            tool_calls = getattr(m, "tool_calls", None)
-            tool_call_id = getattr(m, "tool_call_id", None)
-        role = role_map.get(str(role), str(role))
-        entry: dict[str, Any] = {"role": role, "content": content if content is not None else ""}
-        if tool_calls:
-            entry["tool_calls"] = tool_calls
-        if tool_call_id:
-            entry["tool_call_id"] = tool_call_id
-        out.append(entry)
+        role = _role_of(m)
+        content = _content_of(m)
+        if content is None:
+            content = ""
+
+        if role == "tool":
+            tc_id = _tool_call_id_of(m)
+            # Mantém apenas tool messages cujo tool_call_id foi mantido.
+            if tc_id is not None and str(tc_id) not in kept_tool_call_ids:
+                continue  # tool órfão: descarta
+            entry: dict[str, Any] = {"role": role, "content": content}
+            if tc_id is not None:
+                entry["tool_call_id"] = tc_id
+            out.append(entry)
+            continue
+
+        if role == "assistant":
+            tool_calls = _tool_calls_of(m)
+            if tool_calls:
+                kept = [tc for tc in tool_calls if str(_tc_id(tc) or "") in kept_tool_call_ids]
+                if kept:
+                    entry = {
+                        "role": role,
+                        "content": content,
+                        "tool_calls": [
+                            {
+                                "id": _tc_id(tc),
+                                "type": "function",
+                                "function": {
+                                    "name": _tc_name(tc),
+                                    "arguments": _tc_args(tc),
+                                },
+                            }
+                            for tc in kept
+                        ],
+                    }
+                else:
+                    # Nenhum tool_call respondeu: descarta a chave tool_calls.
+                    # Se content também estiver vazio, omite a mensagem stub.
+                    if content.strip():
+                        entry = {"role": role, "content": content}
+                    else:
+                        continue
+            else:
+                entry = {"role": role, "content": content}
+            out.append(entry)
+            continue
+
+        # user / system / outros: passa adiante.
+        out.append({"role": role, "content": content})
+
     return out
 
 
@@ -952,6 +1037,62 @@ def _run_graph_self_test() -> None:
     )
 
     print("  [1/2] Cenario 1: MAX_AGENT_STEPS -> act -> synthesize            (PASS)")
+
+    # ------------------------------------------------------------------
+    # Cenario 1b: _to_openai_messages sanitiza tool_calls orfaos
+    # ------------------------------------------------------------------
+    # Simula checkpoint antigo/corrompido: assistant com 2 tool_calls, mas
+    # apenas um deles (tc_ok) tem uma mensagem role="tool" correspondente.
+    # O outro (tc_orfao) ficou sem resposta -> deve ser removido.
+    msg_assistant_orphan = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "tc_ok", "type": "function", "function": {"name": "get_state_statistics", "arguments": "{}"}},
+            {"id": "tc_orfao", "type": "function", "function": {"name": "get_recent_cycles", "arguments": "{}"}},
+        ],
+    }
+    msg_tool_ok = {
+        "role": "tool",
+        "tool_call_id": "tc_ok",
+        "content": '{"states": []}',
+    }
+    msg_tool_orphan = {
+        "role": "tool",
+        "tool_call_id": "tc_orfao_orphan",
+        "content": "resposta sem chamada correspondente",
+    }
+    sanitized = _to_openai_messages(
+        [msg_assistant_orphan, msg_tool_ok, msg_tool_orphan]
+    )
+    roles = [m["role"] for m in sanitized]
+    assert roles == ["assistant", "tool"], f"roles inesperados apos sanitizacao: {roles}"
+    assistant_msg = sanitized[0]
+    assert "tool_calls" in assistant_msg, "tool_calls deveria ser mantido (tem respondido)"
+    assert len(assistant_msg["tool_calls"]) == 1, (
+        f"deveria manter apenas 1 tool_call (o respondido), got {len(assistant_msg['tool_calls'])}"
+    )
+    assert assistant_msg["tool_calls"][0]["id"] == "tc_ok", (
+        f"deveria manter apenas tc_ok, got {assistant_msg['tool_calls'][0]['id']}"
+    )
+    tool_msg = sanitized[1]
+    assert tool_msg["role"] == "tool" and tool_msg["tool_call_id"] == "tc_ok"
+
+    # Caso extremo: assistant com tool_calls onde NENHUM foi respondido,
+    # e content vazio -> a mensagem deve ser omitida inteira.
+    msg_assistant_all_orphan = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "tc_sem_resposta", "type": "function", "function": {"name": "x", "arguments": "{}"}},
+        ],
+    }
+    sanitized2 = _to_openai_messages([msg_assistant_all_orphan])
+    assert sanitized2 == [], (
+        f"assistant com tool_calls orfaos e content vazio deveria ser omitido, got {sanitized2}"
+    )
+
+    print("  [1b/2] _to_openai_messages sanitiza tool_calls orfaos               (PASS)")
 
     # ------------------------------------------------------------------
     # Cenário 2: Turno 1 atinge max_steps=2 (synthesize) e Turno 2 na mesma

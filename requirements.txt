@@ -4,8 +4,8 @@ pymodbus>=3.6
 # Camada OCF (Servidor e Cliente OPC UA)
 asyncua>=1.1
 
-# Camada ACP (AI Agent OpenAI-compatible + carregamento de .env)
-openai>=1.40
+# Camada ACP (AI Agent via LangChain ChatOpenAI + carregamento de .env)
+langchain-openai>=1.0
 python-dotenv>=1.0
 
 # Camada ACP (Orquestração de agentes — LangGraph)

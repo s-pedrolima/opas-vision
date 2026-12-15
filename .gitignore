@@ -12,6 +12,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 *.sqlite3
+*.sqlite
 *.log
 deploy.log
 /OCF/data/

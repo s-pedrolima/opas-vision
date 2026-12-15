@@ -8,6 +8,10 @@ asyncua>=1.1
 openai>=1.40
 python-dotenv>=1.0
 
+# Camada ACP (Orquestração de agentes — LangGraph)
+langgraph>=0.2
+langgraph-checkpoint-sqlite>=3.0
+
 # Camada ACP (Interface Web de Gestão — Level 3 MOM/APM Console)
 fastapi>=0.115
 uvicorn>=0.32

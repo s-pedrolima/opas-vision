@@ -2830,10 +2830,15 @@ a {
 
 /* Tool-call collapsible blocks */
 .ai-tool-block {
-  margin: 10px 0 0;
+  margin: 0 0 10px 0;
   border: 1px solid var(--rule);
   border-radius: var(--radius-sm);
   background: var(--bg-inset);
+}
+
+.ai-tool-block:last-child,
+.ai-tool-block:has(+ .ai-content:empty) {
+  margin-bottom: 0;
 }
 
 .ai-tool-block summary {

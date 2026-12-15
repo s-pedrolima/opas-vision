@@ -1728,8 +1728,8 @@ function renderAiMessage(m) {
       <div class="ai-avatar">${esc(avatar)}</div>
       <div>
         <div class="ai-bubble ${isUser ? "user" : ""}">
-          <div class="ai-content">${contentHtml}</div>
           ${toolBlocks}
+          <div class="ai-content">${contentHtml}</div>
         </div>
         <div class="ai-message-meta mono">${esc(label)}</div>
       </div>

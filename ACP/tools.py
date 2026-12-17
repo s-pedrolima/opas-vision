@@ -919,7 +919,75 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_knowledge_base",
+            "description": (
+                "Hybrid search (BM25 + fastembed vector + RRF) over ACP knowledge base. "
+                "Use for: technical procedures (LOTO, troubleshooting), ISA-18.2 alarm policies, "
+                "manuals/playbooks, past incident correlation, work order history. "
+                "Scope options: 'all' (default), 'docs' (manuals: 01_manual, 02_playbook, "
+                "03_seguranca_loto, 04_alarmes), 'incidents' (past incident reports), "
+                "'work_orders' (past WOs). Returns citations [fonte: arquivo#seção]."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query (technical terms, Portuguese questions, tags like Base_Up_Sensor, T_Weld, ISA-18.2)."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "docs", "incidents", "work_orders"],
+                        "description": "Search scope: 'all' (default), 'docs', 'incidents', 'work_orders'.",
+                        "default": "all"
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "Number of results (1 to 10, default 5).",
+                        "default": 5
+                    }
+                },
+                "required": ["query"],
+            },
+        },
+    },
 ]
+
+# ---------------------------------------------------------------------------
+# Tool 8: Busca Híbrida na Base de Conhecimento (RAG Híbrido: FTS5 + fastembed RRF)
+# ---------------------------------------------------------------------------
+def search_knowledge_base(
+    query: str,
+    scope: str = "all",
+    top_k: int = 5
+) -> dict[str, Any]:
+    """
+    Busca híbrida (BM25 + Vector + RRF) na base de conhecimento ACP.
+
+    Args:
+        query: Texto da busca (termos técnicos, perguntas em português, etc.)
+        scope: Escopo da busca - "all" (padrão), "docs" (manuais/playbooks/segurança/alarmes),
+               "incidents" (relatórios de incidentes passados), "work_orders" (ordens de serviço).
+        top_k: Número de resultados (1 a 10, padrão 5).
+
+    Returns:
+        Dict com query, scope, total_chunks_searched, results[].
+        Cada result contém: source, scope, section, citation, score, bm25_rank, vector_rank, content.
+    """
+    # Importação tardia para evitar dependência circular no módulo ACP
+    try:
+        from ACP.rag import search_knowledge_base as _search
+    except ImportError:
+        from rag import search_knowledge_base as _search
+
+    try:
+        return _search(query, scope=scope, top_k=top_k)
+    except Exception as exc:
+        return {"error": f"Failed to search knowledge base: {exc}"}
+
 
 # Mapa nome -> função Python real (usado pelo Agent Loop quando a LLM pedir uma tool)
 TOOL_REGISTRY = {
@@ -930,6 +998,7 @@ TOOL_REGISTRY = {
     "get_docker_status": get_docker_status,
     "get_recent_incidents": get_recent_incidents,
     "get_open_work_orders": get_open_work_orders,
+    "search_knowledge_base": search_knowledge_base,
 }
 
 
@@ -968,6 +1037,7 @@ if __name__ == "__main__":
         ("get_docker_status", {"tail_logs": 5}),
         ("get_recent_incidents", {"limit": 5}),
         ("get_open_work_orders", {"limit": 10}),
+        ("search_knowledge_base", {"query": "Base_Up_Sensor", "scope": "docs", "top_k": 3}),
     ]
 
     for tool_name, tool_args in tests:

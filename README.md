@@ -38,10 +38,13 @@ O projeto aplica um princípio fundamental de sistemas híbridos:
 │   ├── historian.py            # Cliente OPC UA -> SQLite (on-change + ciclos da FSM)
 │   └── data/                   # Banco historian.db (ignorado pelo git)
 ├── ACP/                        # Advanced Computing Platform
-│   ├── tools.py                # 6 ferramentas somente-leitura + schemas JSON
+│   ├── tools.py                # 8 ferramentas somente-leitura (+ search_knowledge_base RAG híbrido)
 │   ├── agent.py                # Agent LangGraph + ChatOpenAI (tool-calling, checkpointer, HITL)
 │   ├── watcher.py              # Detector determinístico que aciona o agente
-│   └── incidents/              # Relatórios de incidentes gerados automaticamente
+│   ├── rag.py                  # Agentic RAG híbrido (SQLite FTS5 + fastembed embeddings ONNX, RRF)
+│   ├── knowledge/              # Documentos técnicos grounded (manuais, playbooks, segurança, alarmes ISA-18.2)
+│   ├── incidents/              # Relatórios de incidentes gerados automaticamente (memória episódica)
+│   └── work_orders/            # Ordens de serviço (Work Orders) estruturadas
 ├── assets/                     # Recursos visuais da documentação (architecture.png)
 ├── Simulation.sh               # Orquestração local de todas as camadas (start/stop/status)
 ├── requirements.txt            # Dependências Python do projeto
@@ -58,6 +61,32 @@ O projeto aplica um princípio fundamental de sistemas híbridos:
 | `read_plc_logic` | `DCN/Controller/plc.xml` | Extrai variáveis (`%IX`, `%QX`, `%MW`) e o código Structured Text limpo |
 | `get_docker_status` | Docker Swarm CLI | Checa réplicas, versão da imagem, histórico de restarts e logs de OpenPLC/Node-RED |
 | `get_recent_incidents` | `ACP/incidents/*.md` | Memória episódica de incidentes anteriores para correlacionar recorrências |
+| `get_open_work_orders` | `ACP/work_orders/*.json` | Lista WOs ativas (OPEN/ACKNOWLEDGED) para evitar duplicatas |
+| `search_knowledge_base` | `ACP/knowledge/`, `incidents/`, `work_orders/` | **RAG Híbrido (BM25 + fastembed + RRF)**: manuais, playbooks, LOTO, ISA-18.2, incidentes passados, WOs passadas |
+
+---
+
+### Agentic RAG Híbrido (ACP/rag.py)
+
+O agente agora dispõe de um motor de busca híbrido **BM25 (SQLite FTS5) + Vector (fastembed ONNX) + Reciprocal Rank Fusion (RRF, k=60)** sobre três fontes:
+
+| Fonte (`scope`) | Conteúdo | Atualização |
+|-----------------|----------|-------------|
+| `docs` | `ACP/knowledge/01_manual_dcn_ws.md`, `02_playbook_troubleshooting.md`, `03_seguranca_loto_ot.md`, `04_alarmes_isa18_2.md` | Estáticos (manuais, playbooks, segurança LOTO, política ISA-18.2) |
+| `incidents` | `ACP/incidents/*.md` | Dinâmico — novos relatórios indexados automaticamente |
+| `work_orders` | `ACP/work_orders/*.json` | Dinâmico — novas WOs indexadas automaticamente |
+
+**Como funciona:**
+1. **Chunking inteligente**: Markdowns divididos por headings (`##`/`###`) com overlap; WOs como chunks estruturados únicos.
+2. **Indexação incremental**: SHA-256 por arquivo — só reindexa modificados; remove chunks de arquivos deletados.
+3. **Busca híbrida**: BM25 léxico (FTS5 unicode61, tokenização segura) + cosine similarity (fastembed `paraphrase-multilingual-MiniLM-L12-v2`, dim=384) fundidos via RRF (k=60).
+4. **Citações**: Resultados incluem `[fonte: arquivo#seção]` para rastreabilidade no diagnóstico do agente.
+
+**Exemplos de uso pelo agente:**
+- `"procedimento LOTO cilindro base"` → `scope="docs"` → cita `03_seguranca_loto_ot.md#Procedimento Padrão LOTO`
+- `"histerese off-delay anti-chattering"` → `scope="docs"` → cita `04_alarmes_isa18_2.md#Canal 1`
+- `"incidente anterior Base_Up degradação"` → `scope="incidents"` → correlaciona relatórios passados
+- `"WO anterior WorkBase vedação"` → `scope="work_orders"` → histórico de WOs do componente
 
 ---
 

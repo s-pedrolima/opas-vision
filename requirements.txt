@@ -8,6 +8,9 @@ asyncua>=1.1
 langchain-openai>=1.0
 python-dotenv>=1.0
 
+# Camada ACP (Agentic RAG híbrido — embeddings locais ONNX)
+fastembed>=0.4
+
 # Camada ACP (Orquestração de agentes — LangGraph)
 langgraph>=0.2
 langgraph-checkpoint-sqlite>=3.0

@@ -166,6 +166,8 @@ class ApprovalDecisionRequest(BaseModel):
     decision: str = Field(..., description="Operator decision: APPROVE or REJECT")
     note: str = Field(default="", max_length=500)
     operator: str = Field(default="acp_console_operator", max_length=80)
+    max_wait_sec: float | None = Field(default=None, description="Override default Safe-State Wait timeout (seconds)")
+    poll_interval_sec: float | None = Field(default=None, description="Override default Safe-State Wait poll interval (seconds)")
 
 
 def _now_utc_iso() -> str:
@@ -617,9 +619,64 @@ def create_app(
             (r for r in records if str(r.get("approval_id", "")).upper() == approval_id.strip().upper()),
             None,
         )
-        target_dcn = matching.get("dcn_id", DCN_ID) if matching else DCN_ID
+        if not matching:
+            return JSONResponse(status_code=404, content={"status": "NOT_FOUND", "error": f"Approval '{approval_id}' not found."})
+
+        target_dcn = matching.get("dcn_id", DCN_ID)
         adapter = adapter_by_id.get(target_dcn, adapters[0])
 
+        # Se a aprovação pendente tem thread_id e há checkpoint interrompido,
+        # usa resume_approval_thread (LangGraph native HITL) em vez de resolve_pending_approval
+        thread_id = matching.get("thread_id")
+        use_langgraph_resume = False
+        if thread_id:
+            # Verifica se há checkpoint com interrupts pendentes
+            try:
+                from ACP.agent import CHECKPOINT_DB_PATH
+                from langgraph.checkpoint.sqlite import SqliteSaver
+                with SqliteSaver.from_conn_string(str(CHECKPOINT_DB_PATH)) as saver:
+                    cp = saver.get({"configurable": {"thread_id": thread_id}})
+                    if cp and cp.interrupts:
+                        use_langgraph_resume = True
+            except Exception:
+                pass  # Fallback para resolve_pending_approval
+
+        if use_langgraph_resume:
+            # Usa LangGraph native interrupt/resume
+            from ACP.agent import resume_approval_thread
+            decision_payload = {
+                "decision": body.decision,
+                "operator": body.operator,
+                "note": body.note,
+            }
+            kwargs: dict[str, Any] = {
+                "thread_id": thread_id,
+                "decision_payload": decision_payload,
+                "db_path": CHECKPOINT_DB_PATH,
+                "max_steps": 10,
+                "live_state_fn": adapter.live_state_fn,
+                "docker_status_fn": adapter.docker_status_fn,
+            }
+            if adapter.docker_exec_fn is not None:
+                kwargs["docker_exec_fn"] = adapter.docker_exec_fn
+
+            try:
+                res = await asyncio.to_thread(resume_approval_thread, **kwargs)
+            except Exception as exc:
+                return JSONResponse(status_code=500, content={"status": "FAILED", "error": f"Resume failed: {exc}"})
+
+            code = 200
+            if res.get("approval_result", {}).get("status") == "WELDING_STUCK_TIMEOUT":
+                code = 409
+            # Enriquece resposta com thread_id e post_action_diagnosis
+            enriched = {
+                **res,
+                "thread_id": thread_id,
+                "post_action_diagnosis": res.get("reply", ""),
+            }
+            return JSONResponse(status_code=code, content=enriched)
+
+        # Fallback: resolve_pending_approval original (para aprovações sem thread_id ou legadas)
         kwargs: dict[str, Any] = {
             "approval_id": approval_id,
             "decision": body.decision,
@@ -631,15 +688,24 @@ def create_app(
         }
         if adapter.docker_exec_fn is not None:
             kwargs["docker_exec_fn"] = adapter.docker_exec_fn
+        if body.max_wait_sec is not None:
+            kwargs["max_wait_sec"] = body.max_wait_sec
+        if body.poll_interval_sec is not None:
+            kwargs["poll_interval_sec"] = body.poll_interval_sec
 
-        # Executa em worker thread porque `docker service update --force` pode levar até 90s
-        res = await asyncio.to_thread(resolve_pending_approval, **kwargs)
+        try:
+            res = await asyncio.to_thread(resolve_pending_approval, **kwargs)
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"status": "FAILED", "error": f"Resolution failed: {exc}"})
+
         code = 200
         if res["status"] == "INVALID_DECISION":
             code = 400
         elif res["status"] == "NOT_FOUND":
             code = 404
         elif res["status"] in ("ALREADY_RESOLVED", "BLOCKED_BY_INTERLOCK_RECHECK", "BLOCKED_BY_ALLOWLIST"):
+            code = 409
+        elif res["status"] == "WELDING_STUCK_TIMEOUT":
             code = 409
         return JSONResponse(status_code=code, content=res)
 
@@ -1107,13 +1173,15 @@ def _run_api_self_test() -> None:
             assert code == 200 and wo_filt["count"] == 1, wo_filt
             print("  [4/14] PATCH /api/work-orders/{id} + dcn_id filtering           (PASS)")
 
-            # 5. HITL Approve bloqueado em tempo real durante WELDING (HTTP 409)
+            # 5. HITL Approve durante WELDING -> Safe-State Wait timeout -> WELDING_STUCK_TIMEOUT (HTTP 409)
+            # Passa timeout curto via request body
             code, blocked = _http_request(
                 base_url, "POST", f"/api/approvals/{approval_id}/decision",
-                {"decision": "APPROVE", "operator": "pedro"},
+                {"decision": "APPROVE", "operator": "pedro", "max_wait_sec": 0.05, "poll_interval_sec": 0.01},
             )
-            assert code == 409 and blocked["status"] == "BLOCKED_BY_INTERLOCK_RECHECK", (code, blocked)
-            print("  [5/14] POST /api/approvals/{id}/decision blocks during WELDING  (PASS)")
+            # Com Safe-State Wait, espera ciclo terminar; se não termina -> WELDING_STUCK_TIMEOUT
+            assert code == 409 and blocked["status"] == "WELDING_STUCK_TIMEOUT", (code, blocked)
+            print("  [5/14] POST /api/approvals/{id}/decision WELDING_STUCK_TIMEOUT  (PASS)")
 
             # 6. Máquina volta a WAITING_FOR_PIECE -> Approve agora executa (HTTP 200)
             live_state_holder["state"] = {
@@ -1243,11 +1311,89 @@ def _run_api_self_test() -> None:
             assert inc2["incident_id"] == legacy_id, inc2
             print("  [14/14] Incidente legado semeado via .md + visivel apos chat   (PASS)")
 
+            # 15. Aprovação HITL LangGraph nativa: interrupt -> resume via POST /api/approvals/{id}/decision
+            # Cria aprovação pendente com thread_id que tem checkpoint interrompido
+            from ACP.agent import CHECKPOINT_DB_PATH, resume_approval_thread
+            from langgraph.checkpoint.sqlite import SqliteSaver
+            from langgraph.types import Command, interrupt as lg_interrupt
+
+            # Semeia aprovação pendente com thread_id
+            test_thread_id = "hitl-test-thread-1"
+            test_approval_id = "APR-HITLTEST1"
+            with _connect_chat_db(chat_db) as conn:
+                conn.execute(
+                    "INSERT INTO chat_threads "
+                    "(thread_id, title, source, incident_id, incident_file, visible_in_console, message_count, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (test_thread_id, "HITL Test", "console", None, None, 1, 0, _now_utc_iso(), _now_utc_iso()),
+                )
+                conn.commit()
+
+            # Mock do resume_approval_thread para testar a integração
+            import ACP.agent as agent_module
+            orig_agent_resume = agent_module.resume_approval_thread
+
+            def mock_resume(thread_id, decision_payload, **kwargs):
+                assert thread_id == test_thread_id
+                assert decision_payload["decision"] == "APPROVE"
+                return {
+                    "thread_id": thread_id,
+                    "reply": "Restart executado com sucesso. Diagnóstico pós-ação: serviço reiniciado.",
+                    "tool_calls": [{"name": "restart_dcn_service", "arguments": '{"service_name": "dcn-ws_openplc"}', "result": '{"status": "EXECUTED"}'}],
+                    "messages": [
+                        {"role": "user", "content": "Aprovar restart"},
+                        {"role": "assistant", "content": "Restart executado com sucesso. Diagnóstico pós-ação: serviço reiniciado."},
+                    ],
+                    "approval_result": {"status": "EXECUTED", "service_name": "dcn-ws_openplc"},
+                    "interrupted": False,
+                }
+
+            agent_module.resume_approval_thread = mock_resume
+
+            # Mock do SqliteSaver.get para retornar checkpoint com interrupts
+            from langgraph.checkpoint.sqlite import SqliteSaver
+            orig_get = SqliteSaver.get
+            def mock_get(self, config):
+                if config.get("configurable", {}).get("thread_id") == test_thread_id:
+                    class MockCheckpoint:
+                        def __init__(self):
+                            self.interrupts = [{"value": {"approval_id": test_approval_id, "thread_id": test_thread_id}}]
+                    return MockCheckpoint()
+                return None
+            SqliteSaver.get = mock_get
+
+            # Cria aprovação pendente com thread_id usando o MESMO contexto do teste (test_ctx)
+            from ACP.actions import _save_pending_approval
+            real_approval_id, _ = _save_pending_approval(
+                test_ctx,
+                "restart_dcn_service",
+                {"service_name": "dcn-ws_openplc", "reason": "test"},
+                {"passed": True, "policy": "SAFE_STATE_VERIFIED_VIA_OPCUA", "reason": "OK"},
+                thread_id=test_thread_id,
+                tool_call_id="tc-hitl-1",
+            )
+
+            code, hitl_res = _http_request(
+                base_url, "POST", f"/api/approvals/{real_approval_id}/decision",
+                {"decision": "APPROVE", "operator": "pedro", "note": "Aprovado via teste"},
+            )
+            assert code == 200, (code, hitl_res)
+            assert hitl_res["thread_id"] == test_thread_id, hitl_res
+            assert "post_action_diagnosis" in hitl_res, hitl_res
+            assert "Restart executado com sucesso" in hitl_res["post_action_diagnosis"], hitl_res
+            assert hitl_res["approval_result"]["status"] == "EXECUTED", hitl_res
+
+            # Restaura mocks
+            SqliteSaver.get = orig_get
+            agent_module.resume_approval_thread = orig_agent_resume
+
+            print("  [15/15] POST /api/approvals/{id}/decision resume LangGraph HITL (PASS)")
+
         finally:
             server.should_exit = True
             thread.join(timeout=3)
 
-    print("\nAll 14 ACP Management Console API checks passed.")
+    print("\nAll 15 ACP Management Console API checks passed.")
 
 
 app = create_app()

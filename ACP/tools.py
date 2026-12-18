@@ -507,8 +507,9 @@ def _run_docker_cmd(args: list[str], timeout: float = 5.0) -> subprocess.Complet
 def get_docker_status(tail_logs: int = 12) -> dict[str, Any]:
     """
     Inspeciona os serviços da stack `dcn-ws` no Docker Swarm (OpenPLC e Node-RED):
-    réplicas ativas, imagem em execução, histórico recente de tarefas/restarts e
-    as últimas linhas de log de cada serviço.
+    réplicas ativas, imagem em execução, histórico recente de tarefas/restarts,
+    estado do container em tempo real (running/paused/exited) e as últimas
+    linhas de log de cada serviço.
     """
     # Guardrail de contexto: limita linhas de log para não estourar tokens
     safe_tail = max(0, min(int(tail_logs), 30))
@@ -573,6 +574,44 @@ def get_docker_status(tail_logs: int = 12) -> dict[str, Any]:
                     }
                 )
 
+        # Estado do(s) container(es) ativo(s) da task do serviço
+        # docker ps -a --filter label=com.docker.swarm.service.name=<svc_name> --format "{{json .}}"
+        containers: list[dict[str, Any]] = []
+        container_state = "unknown"
+        container_status = ""
+        try:
+            ct_proc = _run_docker_cmd(
+                [
+                    "ps",
+                    "-a",
+                    "--filter",
+                    f"label=com.docker.swarm.service.name={svc_name}",
+                    "--format",
+                    "{{json .}}",
+                ]
+            )
+            if ct_proc.returncode == 0:
+                for cline in ct_proc.stdout.splitlines():
+                    if not cline.strip():
+                        continue
+                    c = json.loads(cline)
+                    containers.append(
+                        {
+                            "id": c.get("ID"),
+                            "state": c.get("State"),
+                            "status": c.get("Status"),
+                        }
+                    )
+        except Exception:
+            # Se falhar ao consultar containers, segue sem essa info
+            pass
+
+        # Determina container_state e container_status do primeiro/container ativo
+        if containers:
+            first = containers[0]
+            container_state = (first.get("state") or "unknown").lower()
+            container_status = first.get("status") or ""
+
         # Últimas linhas de log do serviço (Node-RED / OpenPLC)
         logs: list[str] = []
         if safe_tail > 0:
@@ -583,6 +622,17 @@ def get_docker_status(tail_logs: int = 12) -> dict[str, Any]:
             if combined:
                 logs = [ln[-220:] for ln in combined.splitlines()[-safe_tail:]]
 
+        # Healthy: replicas ok E container running
+        replicas_str = svc.get("Replicas", "0/0")
+        replicas_ok = False
+        if "/" in replicas_str:
+            try:
+                current, desired = replicas_str.split("/")
+                replicas_ok = int(current) >= int(desired) and int(desired) > 0
+            except ValueError:
+                pass
+        healthy = replicas_ok and container_state == "running"
+
         services_info.append(
             {
                 "name": svc_name,
@@ -591,6 +641,10 @@ def get_docker_status(tail_logs: int = 12) -> dict[str, Any]:
                 "ports": svc.get("Ports"),
                 "recent_tasks": tasks,
                 "recent_logs": logs,
+                "containers": containers[:3],  # up to 3 most recent
+                "container_state": container_state,  # "running", "paused", "exited", "unknown"
+                "container_status": container_status,  # e.g. "Up 2 minutes (Paused)"
+                "healthy": healthy,  # convenience flag for UIs/agents
             }
         )
 

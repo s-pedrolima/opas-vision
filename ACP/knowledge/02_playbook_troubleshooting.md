@@ -85,9 +85,12 @@ get_docker_status(tail_logs=20)  # → replicas, logs recentes
 | Sensor travado em TRUE (falso positivo) | **WO HIGH** — limpar/contatar sensor, verificar fiação |
 | Cilindro não atinge fim de curso (vazamento/pressão) | **WO HIGH** — inspecionar pneumática, vedação do cilindro |
 | OpenPLC travado (State 2, timer não avança) | `restart_dcn_service("dcn-ws_openplc", ...)` **após** confirmar State ≠ 2 e Burner=False (HITL obrigatório) |
+| **Node-RED Gateway Frozen** (`container_state: "paused"`, `healthy: false`) | `restart_dcn_service("dcn-ws_nodered", reason="Gateway Modbus→OPC UA frozen — container paused")` **imediato** (Node-RED está fora do laço de 20 ms — `HMI_GATEWAY_OUT_OF_CONTROL_LOOP`; modo autônomo enfileira `PENDING_HUMAN_APPROVAL` no Console) |
 | Evento transitório já normalizado (elapsed_sec caiu sozinho) | **Não abrir WO** — registrar no diagnóstico como transitório |
 
 > **Nota:** Intertravamento `evaluate_restart_interlock` **bloqueia** restart do OpenPLC se `Burner=True` ou `Machine_State=2` (WELDING). Nunca force restart durante soldagem ativa!
+>
+> **Dica chave para diferenciar:** Se `get_live_machine_state()` responde (sem erro OPC UA) mas `elapsed_sec` do estado não muda E `get_docker_status()` mostra `dcn-ws_nodered` com `container_state: "paused"` / `healthy: false` enquanto `dcn-ws_openplc` está `running`/`healthy: true` → **Gateway Node-RED congelado**, não falha de sensor nem PLC.
 
 ---
 
@@ -104,6 +107,11 @@ get_docker_status(tail_logs=20)  # → replicas, logs recentes
 - OpenPLC não roda → sem PLC → sem escrita coils %QX → simulação não recebe comandos.
 - Node-RED não roda → sem Gateway OPC UA → porta 4840 fechada.
 - Historian para de gravar (sem dados OPC UA) → `last_telemetry_age_sec` cresce indefinidamente.
+
+### Caso Especial: Gateway Node-RED Congelado (NÃO é stack offline)
+**Sintoma diferente:** `get_live_machine_state()` **responde sem erro** (servindo o último snapshot congelado do `opcua_server.py`), mas `get_recent_cycles()` mostra `elapsed_sec` crescendo sem mudança de estado (ex.: `WELDING` por 60+ s).  
+`get_docker_status()` mostra `dcn-ws_openplc` saudável (`running`, `healthy: true`, `1/1`) mas `dcn-ws_nodered` com `container_state: "paused"`, `healthy: false`.  
+**Ação:** Veja **Seção 2 — Node-RED Gateway Frozen** acima.
 
 ### Verificações via Tools
 ```python

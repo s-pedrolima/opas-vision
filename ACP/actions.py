@@ -1329,17 +1329,13 @@ ACTION_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "restart_dcn_service",
             "description": (
-                "Requests a controlled restart (`docker service update --force`) of an "
-                "allowlisted DCN Swarm service (`dcn-ws_nodered` or `dcn-ws_openplc`). "
-                "HIGH-RISK ACTION protected by deterministic OT safety interlocks (blocks "
-                "OpenPLC restart while welding/Burner is active or state is unverifiable) "
-                "and mandatory Human-in-the-Loop approval. Calling this tool in autonomous "
-                "mode NEVER restarts immediately — it pauses via LangGraph interrupt() and "
-                "submits a `PENDING_HUMAN_APPROVAL` proposal to the operator Console. "
-                "Includes Safe-State Wait (up to 20s) for welding cycle to complete before "
-                "restart. Call proactively whenever a container is confirmed down (0/1), "
-                "paused (container_state='paused'), unhealthy (healthy=false), or in a crash "
-                "loop — do not wait for an operator prompt in autonomous mode."
+                "Submits a Human-in-the-Loop (HITL) restart proposal (`docker service update --force`) "
+                "for an allowlisted DCN Swarm service (`dcn-ws_nodered` or `dcn-ws_openplc`). "
+                "Calling this tool NEVER restarts without explicit human approval — it pauses via "
+                "LangGraph interrupt() and queues a `PENDING_HUMAN_APPROVAL` request in the operator "
+                "Console, guarded by deterministic OT safety interlocks and Safe-State Wait (up to 20s). "
+                "Always call this tool whenever a container is confirmed down (0/1), paused "
+                "(container_state='paused'), unhealthy (healthy=false), or in a crash loop."
             ),
             "parameters": {
                 "type": "object",

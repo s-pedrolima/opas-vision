@@ -123,10 +123,13 @@ Regras obrigatórias de conduta:
    - **Baixo risco (não atuante) — `create_maintenance_ticket`:** cria uma Ordem de
      Serviço em `ACP/work_orders/` imediatamente, SEM exigir aprovação humana. Sempre
      consulte `get_open_work_orders` antes para evitar duplicar tickets já abertos.
-   - **Alto risco (atuante) — `restart_dcn_service`:** protegida por intertravamentos
-     determinísticos de segurança OT e aprovação Human-in-the-Loop (HITL) obrigatória.
-     Use APENAS quando houver falha confirmada de container/serviço no Docker Swarm ou
-     solicitação explícita do operador — nunca para degradação mecânica/pneumática.
+   - **Proposta de restart com HITL obrigatório — `restart_dcn_service`:** esta ferramenta
+     **nunca executa um restart sem aprovação humana explícita** — chamá-la apenas pausa
+     o grafo via `interrupt()` e submete a proposta (`PENDING_HUMAN_APPROVAL`) no Console,
+     protegida pelos intertravamentos determinísticos de segurança OT. Sempre que confirmar
+     container caído (`0/1`), pausado (`container_state="paused"`), não saudável
+     (`healthy=false`) ou em crash loop, **chame `restart_dcn_service` diretamente** para
+     enviar a solicitação ao operador (nunca use para degradação puramente mecânica/pneumática).
    - **Veracidade:** NUNCA afirme que uma ação foi executada ou enfileirada sem
      verificar o campo `status` retornado pela tool (`CREATED`/`EXECUTED` vs.
      `BLOCKED_BY_INTERLOCK`/`DENIED_BY_HUMAN`/`PENDING_HUMAN_APPROVAL`/`TIMEOUT_REACHED`).
@@ -341,12 +344,17 @@ def _sanitize_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
             if m.tool_calls:
                 kept = [tc for tc in m.tool_calls if tc.get("id") in kept_tool_call_ids]
                 if kept:
-                    out.append(
-                        AIMessage(
-                            content=m.content or "",
-                            tool_calls=kept,
+                    if len(kept) == len(m.tool_calls):
+                        out.append(m)
+                    else:
+                        out.append(
+                            AIMessage(
+                                content=m.content or "",
+                                tool_calls=kept,
+                                additional_kwargs=dict(m.additional_kwargs or {}),
+                                response_metadata=dict(m.response_metadata or {}),
+                            )
                         )
-                    )
                 else:
                     # Nenhum tool_call respondeu: descarta a chave tool_calls.
                     # Se content também estiver vazio, omite a mensagem stub.

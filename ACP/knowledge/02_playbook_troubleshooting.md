@@ -109,9 +109,9 @@ get_docker_status(tail_logs=20)  # → replicas, logs recentes
 - Historian para de gravar (sem dados OPC UA) → `last_telemetry_age_sec` cresce indefinidamente.
 
 ### Caso Especial: Gateway Node-RED Congelado (NÃO é stack offline)
-**Sintoma diferente:** `get_live_machine_state()` **responde sem erro** (servindo o último snapshot congelado do `opcua_server.py`), mas `get_recent_cycles()` mostra `elapsed_sec` crescendo sem mudança de estado (ex.: `WELDING` por 60+ s).  
-`get_docker_status()` mostra `dcn-ws_openplc` saudável (`running`, `healthy: true`, `1/1`) mas `dcn-ws_nodered` com `container_state: "paused"`, `healthy: false`.  
-**Ação:** Veja **Seção 2 — Node-RED Gateway Frozen** acima.
+**Sintoma:** `get_live_machine_state()` **responde sem erro** (servindo o último snapshot congelado do `opcua_server.py`), mas `get_recent_cycles()` mostra `elapsed_sec` crescendo sem mudança de estado (ex.: `WELDING` ou `FINISHING_PROCESS` travado). `get_docker_status()` mostra `dcn-ws_openplc` saudável (`running`, `healthy: true`, `1/1`), mas `dcn-ws_nodered` com `container_state: "paused"` e `healthy: false`.
+**Classificação:** `container_state: "paused"` com `healthy: false` **É uma falha confirmada de container congelado** (mesmo que o Swarm ainda exiba `1/1`).
+**Ação obrigatória (modo autônomo ou interativo):** Chame **`restart_dcn_service("dcn-ws_nodered", reason="Gateway Modbus->OPC UA frozen (container paused / healthy=false)")` imediatamente** — não se limite a recomendar em texto. No modo autônomo, chamar a tool **NÃO reinicia sozinho**: ela pausa o grafo via LangGraph `interrupt()` e enfileira **`PENDING_HUMAN_APPROVAL`** na aba Approvals do Console, que é justamente o mecanismo oficial de aprovação humana (`HMI_GATEWAY_OUT_OF_CONTROL_LOOP`). **NÃO** reinicie `dcn-ws_openplc`.
 
 ### Verificações via Tools
 ```python
@@ -174,7 +174,8 @@ get_recent_cycles()     # → mostra close_reason, permite identificar visualmen
 | Critério | Abre WO? | Enfileira Restart? | Justificativa no Relatório |
 |----------|----------|-------------------|---------------------------|
 | Anomalia confirmada + severidade ≥ MEDIUM + confiança ≥ MEDIUM + sem WO aberta | **SIM** | NÃO | `ticket_id`, `severity`, `confidence`, `status=CREATED` |
-| Falha container confirmada (0/1) + OPC UA offline | NÃO | **SIM** (PENDING_HUMAN_APPROVAL) | `approval_id`, serviço, `status=PENDING_HUMAN_APPROVAL` |
+| Falha de container confirmada (`0/1`, crash loop, ou `container_state="paused"` / `healthy=false`) | NÃO | **SIM** (`PENDING_HUMAN_APPROVAL` via `interrupt()`) | `approval_id`, serviço, `status=PENDING_HUMAN_APPROVAL` |
+| Gateway `dcn-ws_nodered` congelado (`container_state="paused"` / `healthy=false`) causando `state_timeout` com OpenPLC saudável | NÃO | **SIM** (`restart_dcn_service("dcn-ws_nodered")` → `PENDING_HUMAN_APPROVAL`) | `approval_id`, `dcn-ws_nodered`, `status=PENDING_HUMAN_APPROVAL` |
 | Evento transitório normalizado | NÃO | NÃO | `"Nenhuma ação autônoma executada — evento transitório normalizado"` |
 | Evidência insuficiente (confiança LOW) | NÃO | NÃO | `"Nenhuma ação autônoma executada — evidência insuficiente"` |
 | WO aberta existente mesmo componente/severidade | NÃO | NÃO | `"WO-XXXX já aberta para WorkBase — sem agravamento relevante"` |

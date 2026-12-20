@@ -1333,11 +1333,13 @@ ACTION_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "allowlisted DCN Swarm service (`dcn-ws_nodered` or `dcn-ws_openplc`). "
                 "HIGH-RISK ACTION protected by deterministic OT safety interlocks (blocks "
                 "OpenPLC restart while welding/Burner is active or state is unverifiable) "
-                "and mandatory Human-in-the-Loop approval (prompts operator in interactive "
-                "mode; queues `PENDING_HUMAN_APPROVAL` for operator review in autonomous "
-                "mode — never restarts autonomously). Includes Safe-State Wait (up to 20s) "
-                "for welding cycle to complete before restart. Use ONLY when container failure "
-                "is confirmed or when explicitly requested by the operator."
+                "and mandatory Human-in-the-Loop approval. Calling this tool in autonomous "
+                "mode NEVER restarts immediately — it pauses via LangGraph interrupt() and "
+                "submits a `PENDING_HUMAN_APPROVAL` proposal to the operator Console. "
+                "Includes Safe-State Wait (up to 20s) for welding cycle to complete before "
+                "restart. Call proactively whenever a container is confirmed down (0/1), "
+                "paused (container_state='paused'), unhealthy (healthy=false), or in a crash "
+                "loop — do not wait for an operator prompt in autonomous mode."
             ),
             "parameters": {
                 "type": "object",

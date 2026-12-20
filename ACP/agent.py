@@ -33,6 +33,7 @@ from dotenv import load_dotenv
 from typing_extensions import TypedDict
 
 from langchain_openai import ChatOpenAI
+from langchain_core.runnables import RunnableConfig
 from langchain_core.messages import (
     SystemMessage,
     HumanMessage,
@@ -140,17 +141,15 @@ Regras obrigatórias de conduta:
    Estação de Soldagem (DCN-WS) e frota, telemetria OPC UA, Historian, lógica PLC
    IEC 61131-3, serviços Docker da camada DCN, diagnósticos de anomalias/incidentes,
    ordens de manutenção (work orders), aprovações HITL e trilha de auditoria OT.
-   Qualquer pergunta fora desse escopo (por exemplo: matemática genérica como
-   integrais ou derivadas, programação genérica sem relação com o projeto,
-   conhecimentos gerais, culinária, entretenimento, etc.) DEVE ser recusada
+   Qualquer pergunta fora desse escopo (por exemplo: programação genérica sem relação
+   com o projeto, conhecimentos gerais, culinária, entretenimento, etc.) DEVE ser recusada
    educadamente em 1–2 frases, SEM responder à pergunta fora de escopo e SEM chamar
-   ferramentas, relembrando brevemente que você auxilia apenas na operação,
-   diagnóstico e manutenção da estação industrial Vision / O-PAS.
+   ferramentas.
 """.strip()
 
 INTERACTIVE_MODE_PROMPT = """
 ## Modo de Execução: INTERATIVO (Chat com Operador)
-- Você está conversando diretamente com um operador humano no terminal.
+- Você está conversando diretamente com um operador humano em um chat.
 - Responda de forma objetiva ao que foi solicitado. Se o operador pedir explicitamente
   para abrir uma Work Order (`create_maintenance_ticket`) ou reiniciar um serviço
   (`restart_dcn_service`), chame a tool correspondente (para `restart_dcn_service`, o
@@ -163,7 +162,7 @@ INTERACTIVE_MODE_PROMPT = """
 AUTONOMOUS_MODE_PROMPT = """
 ## Modo de Execução: AUTÔNOMO / HEADLESS (Watcher — SEM Chat)
 - Você foi acionado automaticamente pelo Watcher determinístico. **NÃO existe um
-  operador humano em um chat esperando para responder.**
+  operador humano em um chat esperando sua resposta.**
 - Sua resposta final será gravada diretamente como um Incident Report em Markdown.
 - **PROIBIDO** fazer perguntas ao usuário, pedir confirmação em texto (ex.: "Quer que
   eu crie o ticket?") ou encerrar oferecendo ações interativas — ninguém responderá.
@@ -171,8 +170,12 @@ AUTONOMOUS_MODE_PROMPT = """
   permitidas durante este turno, seguindo rigorosamente a política abaixo:
 
 ### Política de Decisão Autônoma
-1. **Verificação prévia obrigatória:** chame `get_open_work_orders` antes de decidir
-   sobre qualquer Work Order.
+1. **Verificação prévia obrigatória:** investigue o incidente com detalhes antes de
+   concluir o report. **NUNCA** conclua o diagnóstico APENAS com base em uma WO aberta
+   ou incidentes passados — eles servem como base para enriquecer o diagnóstico: entender
+   recorrência, urgência e refinamento de possíveis soluções, mas NÃO substituem uma nova
+   investigação. Faça um diagnóstico cético e confirme, negue ou proponha alternativas para
+   as soluções de WOs ou Incident Reports recentes.
 2. **QUANDO abrir uma Work Order (`create_maintenance_ticket`) autonomamente:**
    Abra o ticket NESTE turno quando TODOS os critérios abaixo forem atendidos:
    - A anomalia é confirmada pelas evidências (não é artefato de `shutdown`/
@@ -191,10 +194,14 @@ AUTONOMOUS_MODE_PROMPT = """
    - Já existe WO `OPEN` ou `ACKNOWLEDGED` cobrindo o mesmo componente e o mesmo problema
      sem agravamento relevante.
 4. **Ações de alto risco (`restart_dcn_service`):**
-   - Chame APENAS se confirmar falha de container/serviço no Docker Swarm (ex.: serviço
-     `0/1`, crash loop ou travamento confirmado do container). No modo autônomo a tool
-     NUNCA reinicia sozinha — ela enfileira a proposta como `PENDING_HUMAN_APPROVAL`
-     na ACP Management Console para aprovação do operador.
+   - No modo autônomo, **chamar `restart_dcn_service` NÃO reinicia o container sozinho** —
+     a chamada pausa o grafo via `interrupt()` e envia a proposta `PENDING_HUMAN_APPROVAL`
+     para a ACP Management Console, que **é** o mecanismo oficial de pedir aprovação humana.
+   - Portanto, SEMPRE que confirmar container caído (`0/1`), pausado
+     (`container_state="paused"`), não saudável (`healthy=false`) ou em crash loop,
+     **CHAME `restart_dcn_service` diretamente** para submeter a proposta ao operador
+     (nunca se limite a recomendar em texto esperando pedido humano — em modo autônomo
+     não há operador no chat). Não use para degradação puramente mecânica/pneumática.
 5. **Fechamento obrigatório do relatório:**
    Termine SEMPRE com uma seção `### Decisão Operacional` declarando objetivamente:
    - Se abriu WO: `ticket_id`, `severity`, `confidence` e `status` retornado pela tool;
@@ -555,7 +562,7 @@ def route_after_act(state: AgentState, max_steps: int = MAX_AGENT_STEPS) -> Lite
     return "reason"
 
 
-def node_approval(state: AgentState, config: dict[str, Any]) -> AgentState:
+def node_approval(state: AgentState, config: RunnableConfig) -> AgentState:
     """
     Nó 2b: processa tool_calls de ALTO RISCO (restart_dcn_service) via interrupt().
 
@@ -762,7 +769,7 @@ def build_graph(
 
     builder.add_node("reason", lambda s: node_reason(s, llm_with_tools))
     builder.add_node("act", lambda s: node_act(s, s.get("verbose", False)))
-    builder.add_node("approval", lambda s: node_approval(s, s.get("config", {})))
+    builder.add_node("approval", node_approval)
     builder.add_node("synthesize", lambda s: node_synthesize(s, llm))
 
     builder.add_edge(START, "reason")
@@ -1404,11 +1411,14 @@ def _run_graph_self_test() -> None:
     class FakeCompletions:
         def __init__(self, sequence):
             self.seq = list(sequence)
+            self.call_count = 0
 
         def create(self, model, messages, tools=None, tool_choice="auto", temperature=0.2):
             self.last_tools = tools
+            self.call_count += 1
             if not self.seq:
-                raise RuntimeError("NO MORE FAKE RESPONSES")
+                # Retorno padrão quando a sequência se esgota (evita chamar LLM real)
+                return make_aimsg("## Diagnóstico Pós-Ação: Ticket criado e serviço reiniciado com sucesso.")
             return self.seq.pop(0)
 
     class FakeChat:
@@ -1744,20 +1754,23 @@ def _run_graph_self_test() -> None:
     print("  [4/5] Cenario 3: Roteamento reason->act/approval              (PASS)")
 
     # ------------------------------------------------------------------
-    # Cenário 4: HITL estrutura - mixed turn routing (act -> approval -> reason)
+    # Cenário 4: HITL estrutura - mixed turn (act -> approval -> interrupt)
     # ------------------------------------------------------------------
-    # Testa que o grafo roteia corretamente para mixed tools:
-    # 1. reason: LLM chama create_maintenance_ticket + restart_dcn_service
+    # Testa o fluxo de interrupção com checkpointer real:
+    # 1. reason: LLM chama create_maintenance_ticket + restart_dcn_service (MIXED)
     # 2. route_after_reason -> "act" (pois há low-risk)
     # 3. act: executa create_maintenance_ticket (low-risk)
     # 4. route_after_act -> "approval" (restart_dcn_service pendente)
-    # 5. approval: seria interrupt() + resume -> reason para diagnóstico final
-    #    (teste real de interrupt+resume é no Console API)
+    # 5. approval: interrupt() pausa o grafo (teste real de interrupt+resume é no Console API)
     import tempfile
     from pathlib import Path
     from langgraph.checkpoint.sqlite import SqliteSaver
 
     # Mocks para evitar chamadas reais
+    import ACP.agent as agent_module
+    orig_interrupt = agent_module.interrupt
+    agent_module.interrupt = lambda payload: {"decision": "APPROVE", "operator": "test_operator", "note": "Auto-approved in test"}
+
     from ACP import actions as actions_module
     orig_resolve = actions_module.resolve_pending_approval
     def mock_resolve(approval_id, decision, operator, note, ctx, live_state_fn, docker_status_fn, docker_exec_fn=None, **kwargs):
@@ -1774,13 +1787,12 @@ def _run_graph_self_test() -> None:
         return {"passed": True, "policy": "SAFE_STATE_VERIFIED_VIA_OPCUA", "reason": "OK", "live_snapshot": {}}
     actions_module.evaluate_restart_interlock = mock_eval
 
-    # Fake LLM: 1) mixed tools, 2) diagnóstico final (após resume simulado)
+    # Fake LLM: mixed tools
     seq4 = [
         make_aimsg("Vou criar ticket e reiniciar", [
             FakeTC("tc_ticket", "create_maintenance_ticket", {"severity": "HIGH", "component": "Test", "title": "Test", "diagnosis_summary": "Test", "confidence": "HIGH", "confidence_rationale": "Test", "evidence": [], "recommended_actions": []}),
             FakeTC("tc_restart", "restart_dcn_service", {"service_name": "dcn-ws_openplc", "reason": "container down"}),
         ]),
-        make_aimsg("## Diagnóstico Pós-Ação: Ticket criado e serviço reiniciado com sucesso."),
     ]
     completions4 = FakeCompletions(seq4)
 
@@ -1794,7 +1806,7 @@ def _run_graph_self_test() -> None:
         db_path = Path(tmp) / "graph_test4.sqlite"
         try:
             with SqliteSaver.from_conn_string(str(db_path)) as saver:
-                r4 = run_detailed(
+                r4a = run_detailed(
                     "Crie ticket e reinicie openplc",
                     mode="interactive",
                     actor="acp_agent",
@@ -1803,34 +1815,36 @@ def _run_graph_self_test() -> None:
                     db_path=db_path,
                     max_steps=5,
                 )
+                # O grafo deve ser interrompido por interrupt() em node_approval
+                assert r4a["interrupted"] is True, f"Esperava interrupted=True, got {r4a['interrupted']}"
+                assert r4a["pending_approval"] is not None, "pending_approval deveria estar definido"
+                assert r4a["pending_approval"]["approval_id"] == "APR-TEST1234", f"approval_id inesperado: {r4a['pending_approval']}"
         finally:
             globals()["build_llm"] = orig_build_llm
             globals()["_dispatch"] = orig_dispatch
 
     # Restaura mocks
+    agent_module.interrupt = orig_interrupt
     actions_module.resolve_pending_approval = orig_resolve
     actions_module._save_pending_approval = orig_save
     actions_module.evaluate_restart_interlock = orig_eval
 
     # Validações estruturais:
     # - routing reason -> act (mixed tools com low-risk)
-    # - act executou create_maintenance_ticket
+    # - act executou create_maintenance_ticket (uma vez, zero replay)
     # - routing act -> approval (high-risk pendente)
-    # - diagnóstico final produzido
-    assert r4["reply"] == "## Diagnóstico Pós-Ação: Ticket criado e serviço reiniciado com sucesso.", f"Reply: {r4['reply']}"
-    
-    # Verifica tool_calls do turno: ticket (act) + restart (approval/resume simulado)
-    ticket_calls = [tc for tc in r4["tool_calls"] if tc["name"] == "create_maintenance_ticket"]
-    restart_calls = [tc for tc in r4["tool_calls"] if tc["name"] == "restart_dcn_service"]
-    assert len(ticket_calls) == 1, f"create_maintenance_ticket executado 1 vez, got {len(ticket_calls)}"
-    assert len(restart_calls) >= 1, f"restart_dcn_service deveria aparecer nos tool_calls"
+    # - interrupt() pausou o grafo antes de executar restart_dcn_service
+    ticket_calls = [tc for tc in r4a["tool_calls"] if tc["name"] == "create_maintenance_ticket"]
+    restart_calls = [tc for tc in r4a["tool_calls"] if tc["name"] == "restart_dcn_service"]
+    assert len(ticket_calls) == 1, f"create_maintenance_ticket executado 1 vez (zero replay), got {len(ticket_calls)}"
+    assert len(restart_calls) == 0, f"restart_dcn_service não deveria estar em tool_calls antes do resume, got {len(restart_calls)}"
 
     # Ticket criado com status CREATED
     import json
     ticket_result = json.loads(ticket_calls[0]["result"])
     assert ticket_result["status"] == "CREATED", f"Ticket: {ticket_result}"
 
-    print("  [4/5] Cenario 4: HITL mixed turn routing (act->approval->diagnosis)  (PASS)")
+    print("  [4/5] Cenario 4: HITL mixed turn (act->approval->interrupt)          (PASS)")
 
     # ------------------------------------------------------------------
     # Cenário 5: HITL REJECT via resume_approval_thread

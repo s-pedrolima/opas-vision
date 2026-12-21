@@ -60,6 +60,9 @@ const state = {
   },
 
   modalAction: null,
+
+  // In-flight async mutation tracking (prevents double/concurrent clicks)
+  pendingActions: new Set(),
 };
 
 // ---------------------------------------------------------------------------
@@ -1076,6 +1079,8 @@ function renderWorkOrders(forceDetail = false) {
 }
 
 function renderTicketDetail(t, force = false) {
+  // Preserve in-flight loading state while a mutation on this ticket is pending
+  if (state.pendingActions.has(t.ticket_id) && !force) return;
   const fp = JSON.stringify(t);
   if (!force && fp === state.fingerprints.ticketDetail) return;
   state.fingerprints.ticketDetail = fp;
@@ -1154,21 +1159,35 @@ function renderTicketDetail(t, force = false) {
     btn.addEventListener("click", async () => {
       const newStatus = btn.dataset.ticketAction;
       const note = (document.getElementById("ticketNoteInput")?.value || "").trim();
-      btn.disabled = true;
+      const ticketId = t.ticket_id;
 
-      const res = await fetchJson(`/api/work-orders/${encodeURIComponent(t.ticket_id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus, note, operator: getOperatorName() }),
-      });
+      // Prevent concurrent mutations on this work order
+      if (state.pendingActions.has(ticketId)) return;
+      state.pendingActions.add(ticketId);
 
-      if (res.ok) {
-        showFeedback("success", `Work order ${t.ticket_id} updated to ${newStatus}.`);
-        await refreshAll(true);
-      } else {
-        showFeedback("error", `Unable to update ${t.ticket_id}: ${res.body?.error || res.status}`);
-        btn.disabled = false;
+      const detailPane = document.getElementById("ticketDetailPane");
+      detailPane?.querySelectorAll("button").forEach((b) => (b.disabled = true));
+      btn.classList.add("is-loading");
+
+      try {
+        const res = await fetchJson(`/api/work-orders/${encodeURIComponent(ticketId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: newStatus, note, operator: getOperatorName() }),
+        });
+
+        if (res.ok) {
+          showFeedback("success", `Work order ${ticketId} updated to ${newStatus}.`);
+        } else {
+          showFeedback("error", `Unable to update ${ticketId}: ${res.body?.error || res.status}`);
+        }
+      } finally {
+        state.pendingActions.delete(ticketId);
+        btn.classList.remove("is-loading");
+        detailPane?.querySelectorAll("button").forEach((b) => (b.disabled = false));
       }
+
+      await refreshAll(true);
     });
   });
 }
@@ -1182,6 +1201,8 @@ function findLiveInterlock(dcnId, serviceName) {
 }
 
 function renderApprovals() {
+  // Skip re-render while any approval mutation is in flight (preserves loading state)
+  if (state.pendingActions.size > 0) return;
   const all = (state.data.approvals || []).filter(
     (a) => state.approvalAssetFilter === "ALL" || (a.dcn_id || "") === state.approvalAssetFilter
   );
@@ -1208,7 +1229,7 @@ function renderApprovals() {
           ? `<span class="pill ${gate.passed ? "pill-success" : "pill-danger"}" title="${esc(gate.reason)}">${gate.passed ? "GATE: READY" : "GATE: INTERLOCKED"}</span>`
           : "";
         return `
-          <article class="approval-entry pending ${isBlockedNow ? "interlocked" : ""}">
+          <article class="approval-entry pending ${isBlockedNow ? "interlocked" : ""}" data-approval-id="${esc(a.approval_id)}">
             <div class="badge-row">
               <span class="pill pill-accent">PENDING APPROVAL</span>
               <span class="pill pill-neutral mono">${esc(a.dcn_id || "—")}</span>
@@ -1263,17 +1284,39 @@ function renderApprovals() {
       .join("");
 
     pendingEl.querySelectorAll("[data-appr-decision]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const approvalId = btn.dataset.apprId;
         const decision = btn.dataset.apprDecision;
         const serviceName = btn.dataset.apprSvc;
         const dcnId = btn.dataset.apprDcn;
         const note = (document.getElementById(`appr-note-${approvalId}`)?.value || "").trim();
 
+        // Prevent concurrent mutations on this approval
+        if (state.pendingActions.has(approvalId)) return;
+        state.pendingActions.add(approvalId);
+
+        const card = btn.closest("article.approval-entry");
+        if (card) {
+          card.classList.add("is-loading");
+          card.setAttribute("data-busy", "true");
+        }
+        card?.querySelectorAll("button").forEach((b) => (b.disabled = true));
+
         if (decision === "APPROVE") {
+          // Open the confirm modal; the modal's confirm button drives submitApprovalDecision.
+          // Lock/loading remain until submitApprovalDecision completes (or modal is dismissed).
           openConfirmModal(approvalId, serviceName, dcnId, note);
         } else {
-          submitApprovalDecision(approvalId, "REJECT", note);
+          try {
+            await submitApprovalDecision(approvalId, "REJECT", note);
+          } finally {
+            state.pendingActions.delete(approvalId);
+            if (card) {
+              card.classList.remove("is-loading");
+              card.removeAttribute("data-busy");
+            }
+            card?.querySelectorAll("button").forEach((b) => (b.disabled = false));
+          }
         }
       });
     });
@@ -1315,20 +1358,48 @@ function openConfirmModal(approvalId, serviceName, dcnId, note) {
 }
 
 function closeConfirmModal() {
+  const action = state.modalAction;
   state.modalAction = null;
   document.getElementById("confirmModal").classList.add("hidden");
+  // If an APPROVE was in flight but the modal was dismissed without confirming,
+  // release the lock and clear loading visuals on the card.
+  if (action) {
+    state.pendingActions.delete(action.approvalId);
+    const card = document.querySelector(`article.approval-entry[data-approval-id="${action.approvalId}"]`);
+    if (card) {
+      card.classList.remove("is-loading");
+      card.removeAttribute("data-busy");
+      card.querySelectorAll("button").forEach((b) => (b.disabled = false));
+    }
+  }
 }
 
 async function submitApprovalDecision(approvalId, decision, note) {
+  // Guard against concurrent mutations on the same approval
+  if (state.pendingActions.has(approvalId)) return;
+  state.pendingActions.add(approvalId);
+
   if (decision === "APPROVE") {
     showFeedback("warn", `Waiting for safe-state window & executing ${approvalId}...`);
   }
 
-  const res = await fetchJson(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ decision, note, operator: getOperatorName() }),
-  });
+  let res;
+  try {
+    res = await fetchJson(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision, note, operator: getOperatorName() }),
+    });
+  } finally {
+    // Always release the lock and clear loading visuals
+    state.pendingActions.delete(approvalId);
+    const card = document.querySelector(`article.approval-entry[data-approval-id="${approvalId}"]`);
+    if (card) {
+      card.classList.remove("is-loading");
+      card.removeAttribute("data-busy");
+      card.querySelectorAll("button").forEach((b) => (b.disabled = false));
+    }
+  }
 
   const status = res.body?.status || `HTTP_${res.status}`;
   if (res.ok && status === "EXECUTED") {
@@ -1767,15 +1838,48 @@ function renderAuditLog() {
           <td><span class="pill ${pillForDecision(entry.decision)}">${esc(entry.decision)}</span></td>
           <td>${esc(target)}</td>
           <td>
-            <details class="log-box" style="margin-top:0;">
-              <summary>Inspect</summary>
-              <pre>${esc(JSON.stringify(entry, null, 2))}</pre>
-            </details>
+            <button class="btn btn-sm btn-ghost" data-audit-inspect="${esc(entry.timestamp_utc)}" type="button" title="Inspect audit entry">Inspect</button>
           </td>
         </tr>
       `;
     })
     .join("");
+
+  // Wire up audit inspect buttons (delegated per render since innerHTML is rebuilt)
+  tbody.querySelectorAll("[data-audit-inspect]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ts = btn.dataset.auditInspect;
+      const entry = (state.data.audit || []).find((e) => shortTime(e.timestamp_utc) === ts);
+      if (!entry) return;
+      openAuditInspectModal(entry);
+    });
+  });
+}
+
+function openAuditInspectModal(entry) {
+  const modal = document.getElementById("auditInspectModal");
+  const statusPill = document.getElementById("auditInspectStatusPill");
+  const metaStrip = document.getElementById("auditInspectMetaStrip");
+  const jsonPre = document.getElementById("auditInspectJson");
+
+  statusPill.className = `pill ${pillForDecision(entry.decision)} mono`;
+  statusPill.textContent = entry.decision || "—";
+
+  metaStrip.innerHTML = `
+    <span class="meta-item"><strong>Timestamp</strong> ${esc(shortTime(entry.timestamp_utc))}</span>
+    <span class="meta-item"><strong>Actor</strong> ${esc(entry.actor)} (${esc(entry.mode || "—")})</span>
+    <span class="meta-item"><strong>Tool</strong> ${esc(entry.tool || "—")}</span>
+    <span class="meta-item"><strong>DCN</strong> ${esc(entry.dcn_id || "—")}</span>
+    <span class="meta-item"><strong>Status</strong> ${esc(entry.decision || "—")}</span>
+  `;
+
+  jsonPre.textContent = JSON.stringify(entry, null, 2);
+
+  modal.classList.remove("hidden");
+}
+
+function closeAuditInspectModal() {
+  document.getElementById("auditInspectModal").classList.add("hidden");
 }
 
 // ---------------------------------------------------------------------------
@@ -1977,6 +2081,7 @@ function setAiSending(sending) {
   const hasText = Boolean(input?.value?.trim());
   status.classList.toggle("hidden", !sending);
   btn.disabled = sending || !hasText;
+  btn.classList.toggle("is-loading", sending);
 }
 
 function appendAiUserMessage(text) {
@@ -2358,6 +2463,8 @@ function init() {
     if (ev.key === "Escape") {
       if (!document.getElementById("confirmModal").classList.contains("hidden")) {
         closeConfirmModal();
+      } else if (!document.getElementById("auditInspectModal").classList.contains("hidden")) {
+        closeAuditInspectModal();
       } else {
         setMobileMenuOpen(false);
       }
@@ -2473,10 +2580,26 @@ function init() {
   });
   document.getElementById("modalConfirmBtn").addEventListener("click", async () => {
     const action = state.modalAction;
-    closeConfirmModal();
-    if (action) {
+    if (!action) return;
+
+    const btn = document.getElementById("modalConfirmBtn");
+    btn.disabled = true;
+    btn.classList.add("is-loading");
+
+    try {
       await submitApprovalDecision(action.approvalId, "APPROVE", action.note);
+    } finally {
+      btn.classList.remove("is-loading");
+      btn.disabled = false;
+      closeConfirmModal();
     }
+  });
+
+  // Audit Inspect Modal — close handlers
+  document.getElementById("auditInspectCloseBtn")?.addEventListener("click", closeAuditInspectModal);
+  document.getElementById("auditInspectDismissBtn")?.addEventListener("click", closeAuditInspectModal);
+  document.getElementById("auditInspectModal")?.addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) closeAuditInspectModal();
   });
 
   // ---------------------------------------------------------------------------

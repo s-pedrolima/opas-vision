@@ -3160,3 +3160,198 @@ a {
 .ai-message-error-bar .btn-sm + .btn-sm {
   margin-left: 6px;
 }
+
+/* --------------------------------------------------------------------------
+   Post-Action Agent Diagnosis Panel (Approvals View)
+   -------------------------------------------------------------------------- */
+.post-action-diagnosis {
+  border: 1px solid var(--accent-border);
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      rgba(184, 29, 107, 0.035) 0px,
+      rgba(184, 29, 107, 0.035) 6px,
+      transparent 6px,
+      transparent 12px
+    ),
+    var(--accent-bg);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.post-action-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--accent-border);
+  background: var(--bg-sheet-head);
+  flex-wrap: wrap;
+}
+
+.post-action-head .sheet-head-title {
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.post-action-head .badge-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.post-action-dismiss {
+  flex-shrink: 0;
+}
+
+.post-action-body {
+  padding: 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-primary);
+}
+
+.post-action-body :first-child {
+  margin-top: 0;
+}
+
+.post-action-body :last-child {
+  margin-bottom: 0;
+}
+
+.post-action-body p {
+  margin: 0 0 10px;
+}
+
+.post-action-body strong {
+  color: var(--ink-primary);
+}
+
+.post-action-body em {
+  color: var(--ink-secondary);
+}
+
+.post-action-body code {
+  font-family: var(--font-mono);
+  font-size: 12.2px;
+  color: var(--accent-ink-soft);
+  background: var(--bg-pure);
+  border: 1px solid var(--accent-border);
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+}
+
+.post-action-body pre {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  background: var(--z1);
+  color: #e2e8f0;
+  border: 1px solid #0e1015;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-x: auto;
+  max-height: 240px;
+}
+
+.post-action-body pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font-size: inherit;
+}
+
+.post-action-body h1,
+.post-action-body h2,
+.post-action-body h3,
+.post-action-body h4 {
+  font-family: var(--font-display);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-primary);
+  line-height: 1.2;
+  margin: 16px 0 8px;
+}
+
+.post-action-body h1 {
+  font-size: 20px;
+  border-bottom: 1px solid var(--rule);
+  padding-bottom: 6px;
+}
+
+.post-action-body h2 {
+  font-size: 17px;
+  border-bottom: 1px solid var(--rule-subtle);
+  padding-bottom: 4px;
+}
+
+.post-action-body h3 {
+  font-size: 15px;
+}
+
+.post-action-body h4 {
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+}
+
+.post-action-body ul,
+.post-action-body ol {
+  margin: 0 0 10px;
+  padding-left: 22px;
+}
+
+.post-action-body li {
+  margin-bottom: 4px;
+}
+
+.post-action-body hr {
+  border: none;
+  border-top: 1px solid var(--rule);
+  margin: 14px 0;
+}
+
+.post-action-body blockquote {
+  margin: 10px 0;
+  padding: 10px 14px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-bg);
+}
+
+.post-action-body table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  margin: 10px 0;
+}
+
+.post-action-body th,
+.post-action-body td {
+  border: 1px solid var(--rule-subtle);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.post-action-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--accent-border);
+  background: var(--bg-sheet-head);
+}
+
+@media (max-width: 900px) {
+  .post-action-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .post-action-head .badge-row {
+    margin-top: 8px;
+  }
+  .post-action-dismiss {
+    margin-top: 8px;
+  }
+}

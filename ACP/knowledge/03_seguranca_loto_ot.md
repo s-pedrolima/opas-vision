@@ -164,7 +164,54 @@ if active_ctx.mode != "interactive" or not sys.stdin.isatty():
 
 ---
 
-## 5. Trilha de Auditoria Imutável (`ACP/audit_log.jsonl`)
+## 5. Safe-State Wait (Wait-for-Cycle-End) — Espera Ativa do Fim do Ciclo de Soldagem
+
+### 5.1 Motivação
+O intertravamento `HARD_INTERLOCK_ACTIVE_WELDING` bloqueia o restart do OpenPLC durante soldagem ativa (State 2 / Burner=True). No modelo anterior, a proteção TOCTOU fazia um **único recheck** no momento da execução: se a máquina tivesse entrado em WELDING, a ação era bloqueada com `BLOCKED_BY_INTERLOCK_RECHECK`.
+
+**Problema:** Em ciclos de soldagem longos, o operador pode aprovar a ação sabendo que o ciclo terminará em breve. Bloquear imediatamente força o operador a esperar manualmente e tentar novamente.
+
+**Solução — Safe-State Wait:** Quando o operador aprova (via terminal ou Console) e o intertravamento indica `HARD_INTERLOCK_ACTIVE_WELDING`, o sistema **aguarda ativamente** o fim do ciclo de soldagem (transição para State 0/3/4 e Burner=False) por até **20 segundos** (configurável), fazendo polling a cada **0.5 segundos** (configurável).
+
+### 5.2 Comportamento por Política do Intertravamento Inicial
+
+| Política Inicial | Comportamento do Safe-State Wait |
+|------------------|----------------------------------|
+| `HARD_INTERLOCK_ACTIVE_WELDING` | **Aguarda** até `max_wait_sec` (padrão 20s) o ciclo terminar (Estado ≠ 2 e Burner=False). Retorna sucesso quando seguro. |
+| `FAIL_CLOSED_UNVERIFIABLE_STATE` | **NÃO espera** — retorna imediato com `waited_sec=0` (fail-closed: na dúvida, bloqueia). |
+| `DEAD_CONTAINER_RECOVERY`, `SAFE_STATE_VERIFIED_VIA_OPCUA`, `HMI_GATEWAY_OUT_OF_CONTROL_LOOP` | Retorna imediato (já é seguro). |
+
+### 5.3 Timeouts e Escalation
+
+- **Timeout atingido (`WELDING_STUCK_TIMEOUT`):** Se a máquina permanecer em WELDING/Burner=True além de `max_wait_sec` (padrão 20s), o restart é **abortado** e retorna status `WELDING_STUCK_TIMEOUT`.
+  - A solicitação permanece `PENDING_HUMAN_APPROVAL` para nova tentativa.
+  - **Ação requerida:** Escalar para Work Order **CRITICAL** + inspeção LOTO física (máquina possivelmente travada em ciclo de soldagem).
+  - Auditoria registra `waited_sec` e snapshot do estado.
+
+- **Parâmetros configuráveis (para testes):**
+  - `SAFE_STATE_WAIT_TIMEOUT_SEC = 20.0` — tempo máximo de espera
+  - `SAFE_STATE_POLL_INTERVAL_SEC = 0.5` — intervalo entre polls
+
+### 5.4 Integração com HITL Nativo (LangGraph `interrupt()` + `Command(resume=...)`)
+
+No fluxo com **LangGraph nativo** (`ACP/agent.py`):
+1. Agente propõe `restart_dcn_service` → grafo roteia para nó `approval`
+2. Nó `approval` verifica Allowlist + Intertravamento inicial
+3. Se `HARD_INTERLOCK_ACTIVE_WELDING`: **prossegue para `interrupt()`** (não bloqueia!) — Safe-State Wait trata na aprovação
+4. `interrupt()` pausa o grafo e devolve payload com `approval_id`, `thread_id`, `service_name`, `interlock`
+5. Operador decide na Console → `POST /api/approvals/{id}/decision` → `resume_approval_thread(..., Command(resume={decision, operator, note}))`
+6. No resume: `resolve_pending_approval` executa **Safe-State Wait + Docker restart + Auditoria**
+7. Grafo retoma → LLM produz **diagnóstico pós-ação** automático
+
+### 5.5 Decisões de Auditoria Relacionadas
+| Decisão | Significado |
+|---------|-------------|
+| `WELDING_STUCK_TIMEOUT` | Máquina travada em WELDING além do timeout — restart abortado, requer WO CRITICAL + LOTO |
+| `BLOCKED_BY_INTERLOCK_RECHECK` | (Legado) Intertravamento bloqueou no recheck único (substituído por Safe-State Wait) |
+
+---
+
+## 6. Trilha de Auditoria Imutável (`ACP/audit_log.jsonl`)
 
 **Toda tentativa** (sucesso, bloqueio, rejeição, timeout) gera entrada JSONL append-only:
 
@@ -198,7 +245,7 @@ if active_ctx.mode != "interactive" or not sys.stdin.isatty():
 
 ---
 
-## 6. Resumo — Matriz de Decisão para Agente Autônomo (Watcher)
+## 7. Resumo — Matriz de Decisão para Agente Autônomo (Watcher)
 
 | Situação | `create_maintenance_ticket` | `restart_dcn_service` |
 |----------|----------------------------|------------------------|
@@ -211,12 +258,14 @@ if active_ctx.mode != "interactive" or not sys.stdin.isatty():
 
 ---
 
-## 7. Referências Cruzadas
+## 8. Referências Cruzadas
 
 - **Código fonte intertravamentos:** `ACP/actions.py` (linhas 225–321 `evaluate_restart_interlock`, 503–640 `restart_dcn_service`, 327–378 HITL)
+- **Safe-State Wait:** `ACP/actions.py` (linhas 332–411 `wait_for_safe_state`, 693–726 integração em `restart_dcn_service`, 1002–1042 em `resolve_pending_approval`)
 - **Auditoria:** `ACP/actions.py` (linhas 113–135 `append_audit_log`, `ACP/audit_log.jsonl`)
 - **Work Orders:** `ACP/actions.py` (linhas 395–497 `create_maintenance_ticket`, 661–749 lifecycle)
 - **Aprovações Pendentes:** `ACP/actions.py` (linhas 351–378 `_save_pending_approval`, 763–970 `resolve_pending_approval`)
+- **HITL Nativo LangGraph:** `ACP/agent.py` (nós `node_approval`, `node_act`, `resume_approval_thread`, `interrupt()`)
 - **Playbook Troubleshooting:** `ACP/knowledge/02_playbook_troubleshooting.md`
 - **Alarmes ISA-18.2:** `ACP/knowledge/04_alarmes_isa18_2.md`
 - **Manual DCN-WS:** `ACP/knowledge/01_manual_dcn_ws.md`

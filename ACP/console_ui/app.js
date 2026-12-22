@@ -1321,7 +1321,7 @@ function closeConfirmModal() {
 
 async function submitApprovalDecision(approvalId, decision, note) {
   if (decision === "APPROVE") {
-    showFeedback("warn", `Running real-time interlock check and executing ${approvalId}...`);
+    showFeedback("warn", `Waiting for safe-state window & executing ${approvalId}...`);
   }
 
   const res = await fetchJson(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
@@ -1332,18 +1332,93 @@ async function submitApprovalDecision(approvalId, decision, note) {
 
   const status = res.body?.status || `HTTP_${res.status}`;
   if (res.ok && status === "EXECUTED") {
-    showFeedback("success", `Action EXECUTED (${approvalId}): ${res.body.service_name} restarted safely.`);
+    const waited = Number(res.body?.waited_sec ?? 0);
+    const waitedSuffix = waited > 0 ? ` (waited ${waited}s for safe state)` : "";
+    showFeedback("success", `Action EXECUTED (${approvalId}): ${res.body.service_name} restarted safely.${waitedSuffix}`);
   } else if (res.ok && status === "DENIED_BY_HUMAN") {
     showFeedback("warn", `Request ${approvalId} rejected by operator.`);
   } else if (status === "BLOCKED_BY_INTERLOCK_RECHECK") {
     showFeedback("error", `HARD INTERLOCK BLOCKED (${approvalId}): ${res.body.reason}`);
+  } else if (status === "WELDING_STUCK_TIMEOUT") {
+    showFeedback("error", `WELDING STUCK TIMEOUT (${approvalId}): ${res.body.reason || "Machine remained in WELDING beyond safe-state wait window."}`);
   } else if (status === "TIMEOUT_REACHED") {
     showFeedback("warn", `Rollout timeout reached (${approvalId}): ${res.body.error}`);
   } else {
     showFeedback("error", `Decision failed (${status}): ${res.body?.reason || res.body?.error || "Unknown error"}`);
   }
 
+  // Render Post-Action Agent Diagnosis panel if present
+  if (res.body?.post_action_diagnosis) {
+    renderPostActionDiagnosis({
+      approvalId,
+      status,
+      diagnosis: res.body.post_action_diagnosis,
+      threadId: res.body.thread_id || null,
+    });
+  }
+
   await refreshAll(true);
+}
+
+// ---------------------------------------------------------------------------
+// Post-Action Agent Diagnosis Panel (Approvals View)
+// ---------------------------------------------------------------------------
+function renderPostActionDiagnosis({ approvalId, status, diagnosis, threadId }) {
+  const container = document.getElementById("postActionDiagnosisContainer");
+  if (!container) return;
+
+  const statusPillClass = pillForDecision(status);
+  const threadButton = threadId
+    ? `<button class="btn btn-sm btn-primary" data-open-thread="${esc(threadId)}" type="button">Open in AI Agent</button>`
+    : "";
+
+  container.innerHTML = `
+    <article class="post-action-diagnosis" data-approval-id="${esc(approvalId)}">
+      <div class="post-action-head">
+        <div>
+          <span class="sheet-head-title">Post-Action Agent Diagnosis</span>
+          <span class="badge-row" style="margin-top:4px;">
+            <span class="pill ${statusPillClass} mono">${esc(status)}</span>
+            <span class="pill pill-neutral mono">${esc(approvalId)}</span>
+          </span>
+        </div>
+        <button class="btn btn-sm btn-ghost post-action-dismiss" type="button" aria-label="Dismiss diagnosis">Dismiss</button>
+      </div>
+      <div class="post-action-body md-body">
+        ${renderMarkdown(diagnosis)}
+      </div>
+      <div class="post-action-foot">
+        ${threadButton}
+      </div>
+    </article>
+  `;
+
+  // Wire up dismiss button
+  container.querySelector(".post-action-dismiss")?.addEventListener("click", () => {
+    container.innerHTML = "";
+    container.classList.add("hidden");
+  });
+
+  // Wire up "Open in AI Agent" button
+  if (threadId) {
+    container.querySelector("[data-open-thread]")?.addEventListener("click", () => {
+      container.innerHTML = "";
+      container.classList.add("hidden");
+      switchView("ai-agent");
+      loadAiThreads();
+      openAiThread(threadId);
+    });
+  }
+
+  container.classList.remove("hidden");
+}
+
+function clearPostActionDiagnosis() {
+  const container = document.getElementById("postActionDiagnosisContainer");
+  if (container) {
+    container.innerHTML = "";
+    container.classList.add("hidden");
+  }
 }
 
 // ---------------------------------------------------------------------------

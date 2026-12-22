@@ -63,6 +63,7 @@ const state = {
 
   // In-flight async mutation tracking (prevents double/concurrent clicks)
   pendingActions: new Set(),
+  pendingDecisionByApproval: new Map(),
 };
 
 // ---------------------------------------------------------------------------
@@ -1212,8 +1213,6 @@ function findLiveInterlock(dcnId, serviceName) {
 }
 
 function renderApprovals() {
-  // Skip re-render while any approval mutation is in flight (preserves loading state)
-  if (state.pendingActions.size > 0) return;
   const all = (state.data.approvals || []).filter(
     (a) => state.approvalAssetFilter === "ALL" || (a.dcn_id || "") === state.approvalAssetFilter
   );
@@ -1234,13 +1233,15 @@ function renderApprovals() {
       .map((a) => {
         const args = a.arguments || {};
         const lastBlocked = a.last_blocked_attempt;
+        const pendingDecision = state.pendingDecisionByApproval.get(a.approval_id);
+        const isPending = Boolean(pendingDecision);
         const gate = findLiveInterlock(a.dcn_id, args.service_name);
         const isBlockedNow = gate ? !gate.passed : false;
         const gatePill = gate
           ? `<span class="pill ${gate.passed ? "pill-success" : "pill-danger"}" title="${esc(gate.reason)}">${gate.passed ? "GATE: READY" : "GATE: INTERLOCKED"}</span>`
           : "";
         return `
-          <article class="approval-entry pending ${isBlockedNow ? "interlocked" : ""}" data-approval-id="${esc(a.approval_id)}">
+          <article class="approval-entry pending ${isBlockedNow ? "interlocked" : ""} ${isPending ? "is-loading" : ""}" data-approval-id="${esc(a.approval_id)}" ${isPending ? 'data-busy="true"' : ""}>
             <div class="badge-row">
               <span class="pill pill-accent">PENDING APPROVAL</span>
               <span class="pill pill-neutral mono">${esc(a.dcn_id || "—")}</span>
@@ -1282,11 +1283,11 @@ function renderApprovals() {
 
             <div class="action-bar">
               <input class="note-input" id="appr-note-${esc(a.approval_id)}" type="text" placeholder="Operator note (recorded in audit log)..." />
-              <button class="btn btn-sm btn-danger" data-appr-decision="APPROVE" data-appr-id="${esc(a.approval_id)}" data-appr-svc="${esc(args.service_name || "")}" data-appr-dcn="${esc(a.dcn_id || "")}" type="button">
-                Approve &amp; Execute
+              <button class="btn btn-sm btn-danger" data-appr-decision="APPROVE" data-appr-id="${esc(a.approval_id)}" data-appr-svc="${esc(args.service_name || "")}" data-appr-dcn="${esc(a.dcn_id || "")}" type="button" ${isPending ? "disabled" : ""}>
+                ${pendingDecision === "APPROVE" ? '<span class="btn-spinner" aria-hidden="true"></span> Executing...' : "Approve &amp; Execute"}
               </button>
-              <button class="btn btn-sm btn-secondary" data-appr-decision="REJECT" data-appr-id="${esc(a.approval_id)}" data-appr-svc="${esc(args.service_name || "")}" data-appr-dcn="${esc(a.dcn_id || "")}" type="button">
-                Reject
+              <button class="btn btn-sm btn-secondary" data-appr-decision="REJECT" data-appr-id="${esc(a.approval_id)}" data-appr-svc="${esc(args.service_name || "")}" data-appr-dcn="${esc(a.dcn_id || "")}" type="button" ${isPending ? "disabled" : ""}>
+                ${pendingDecision === "REJECT" ? '<span class="btn-spinner" aria-hidden="true"></span> Rejecting...' : "Reject"}
               </button>
             </div>
           </article>
@@ -1297,6 +1298,7 @@ function renderApprovals() {
     pendingEl.querySelectorAll("[data-appr-decision]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const approvalId = btn.dataset.apprId;
+        if (state.pendingActions.has(approvalId)) return;
         const decision = btn.dataset.apprDecision;
         const serviceName = btn.dataset.apprSvc;
         const dcnId = btn.dataset.apprDcn;
@@ -1359,12 +1361,19 @@ async function submitApprovalDecision(approvalId, decision, note) {
   // Guard against concurrent mutations on the same approval
   if (state.pendingActions.has(approvalId)) return;
   state.pendingActions.add(approvalId);
+  state.pendingDecisionByApproval.set(approvalId, decision);
   const card = [...document.querySelectorAll("article.approval-entry[data-approval-id]")]
     .find((entry) => entry.dataset.approvalId === approvalId);
   if (card) {
     card.classList.add("is-loading");
     card.setAttribute("data-busy", "true");
-    card.querySelectorAll("button").forEach((button) => (button.disabled = true));
+    card.querySelectorAll("button").forEach((button) => {
+      button.disabled = true;
+      const buttonDecision = button.dataset.apprDecision;
+      if (buttonDecision === decision) {
+        button.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span> ${decision === "APPROVE" ? "Executing..." : "Rejecting..."}`;
+      }
+    });
   }
 
   try {
@@ -1408,6 +1417,7 @@ async function submitApprovalDecision(approvalId, decision, note) {
     await refreshAll(true);
   } finally {
     state.pendingActions.delete(approvalId);
+    state.pendingDecisionByApproval.delete(approvalId);
     if (card) {
       card.classList.remove("is-loading");
       card.removeAttribute("data-busy");
@@ -2579,6 +2589,7 @@ function init() {
     btn.classList.add("is-loading");
 
     try {
+      closeConfirmModal();
       await submitApprovalDecision(action.approvalId, "APPROVE", action.note);
     } finally {
       btn.classList.remove("is-loading");

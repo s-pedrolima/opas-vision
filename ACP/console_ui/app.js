@@ -1302,32 +1302,11 @@ function renderApprovals() {
         const dcnId = btn.dataset.apprDcn;
         const note = (document.getElementById(`appr-note-${approvalId}`)?.value || "").trim();
 
-        // Prevent concurrent mutations on this approval
-        if (state.pendingActions.has(approvalId)) return;
-        state.pendingActions.add(approvalId);
-
-        const card = btn.closest("article.approval-entry");
-        if (card) {
-          card.classList.add("is-loading");
-          card.setAttribute("data-busy", "true");
-        }
-        card?.querySelectorAll("button").forEach((b) => (b.disabled = true));
-
         if (decision === "APPROVE") {
-          // Open the confirm modal; the modal's confirm button drives submitApprovalDecision.
-          // Lock/loading remain until submitApprovalDecision completes (or modal is dismissed).
+          // The approval is locked only after the operator confirms the modal.
           openConfirmModal(approvalId, serviceName, dcnId, note);
         } else {
-          try {
-            await submitApprovalDecision(approvalId, "REJECT", note);
-          } finally {
-            state.pendingActions.delete(approvalId);
-            if (card) {
-              card.classList.remove("is-loading");
-              card.removeAttribute("data-busy");
-            }
-            card?.querySelectorAll("button").forEach((b) => (b.disabled = false));
-          }
+          await submitApprovalDecision(approvalId, "REJECT", note);
         }
       });
     });
@@ -1370,76 +1349,72 @@ function openConfirmModal(approvalId, serviceName, dcnId, note) {
 
 function closeConfirmModal() {
   const action = state.modalAction;
+  // Keep the confirmation visible until the in-flight request and refresh finish.
+  if (action && state.pendingActions.has(action.approvalId)) return;
   state.modalAction = null;
   document.getElementById("confirmModal").classList.add("hidden");
-  // If an APPROVE was in flight but the modal was dismissed without confirming,
-  // release the lock and clear loading visuals on the card.
-  if (action) {
-    state.pendingActions.delete(action.approvalId);
-    const card = document.querySelector(`article.approval-entry[data-approval-id="${action.approvalId}"]`);
-    if (card) {
-      card.classList.remove("is-loading");
-      card.removeAttribute("data-busy");
-      card.querySelectorAll("button").forEach((b) => (b.disabled = false));
-    }
-  }
 }
 
 async function submitApprovalDecision(approvalId, decision, note) {
   // Guard against concurrent mutations on the same approval
   if (state.pendingActions.has(approvalId)) return;
   state.pendingActions.add(approvalId);
-
-  if (decision === "APPROVE") {
-    showFeedback("warn", `Waiting for safe-state window & executing ${approvalId}...`);
+  const card = [...document.querySelectorAll("article.approval-entry[data-approval-id]")]
+    .find((entry) => entry.dataset.approvalId === approvalId);
+  if (card) {
+    card.classList.add("is-loading");
+    card.setAttribute("data-busy", "true");
+    card.querySelectorAll("button").forEach((button) => (button.disabled = true));
   }
 
-  let res;
   try {
-    res = await fetchJson(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
+    if (decision === "APPROVE") {
+      showFeedback("warn", `Waiting for safe-state window & executing ${approvalId}...`);
+    }
+
+    const res = await fetchJson(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ decision, note, operator: getOperatorName() }),
     });
+
+    const status = res.body?.status || `HTTP_${res.status}`;
+    if (res.ok && status === "EXECUTED") {
+      const waited = Number(res.body?.waited_sec ?? 0);
+      const waitedSuffix = waited > 0 ? ` (waited ${waited}s for safe state)` : "";
+      showFeedback("success", `Action EXECUTED (${approvalId}): ${res.body.service_name} restarted safely.${waitedSuffix}`);
+    } else if (res.ok && status === "DENIED_BY_HUMAN") {
+      showFeedback("warn", `Request ${approvalId} rejected by operator.`);
+    } else if (status === "BLOCKED_BY_INTERLOCK_RECHECK") {
+      showFeedback("error", `HARD INTERLOCK BLOCKED (${approvalId}): ${res.body.reason}`);
+    } else if (status === "WELDING_STUCK_TIMEOUT") {
+      showFeedback("error", `WELDING STUCK TIMEOUT (${approvalId}): ${res.body.reason || "Machine remained in WELDING beyond safe-state wait window."}`);
+    } else if (status === "TIMEOUT_REACHED") {
+      showFeedback("warn", `Rollout timeout reached (${approvalId}): ${res.body.error}`);
+    } else {
+      showFeedback("error", `Decision failed (${status}): ${res.body?.reason || res.body?.error || "Unknown error"}`);
+    }
+
+    // Render Post-Action Agent Diagnosis panel if present
+    if (res.body?.post_action_diagnosis) {
+      renderPostActionDiagnosis({
+        approvalId,
+        status,
+        diagnosis: res.body.post_action_diagnosis,
+        threadId: res.body.thread_id || null,
+      });
+    }
+
+    await refreshAll(true);
   } finally {
-    // Always release the lock and clear loading visuals
     state.pendingActions.delete(approvalId);
-    const card = document.querySelector(`article.approval-entry[data-approval-id="${approvalId}"]`);
     if (card) {
       card.classList.remove("is-loading");
       card.removeAttribute("data-busy");
-      card.querySelectorAll("button").forEach((b) => (b.disabled = false));
+      card.querySelectorAll("button").forEach((button) => (button.disabled = false));
     }
+    renderApprovals();
   }
-
-  const status = res.body?.status || `HTTP_${res.status}`;
-  if (res.ok && status === "EXECUTED") {
-    const waited = Number(res.body?.waited_sec ?? 0);
-    const waitedSuffix = waited > 0 ? ` (waited ${waited}s for safe state)` : "";
-    showFeedback("success", `Action EXECUTED (${approvalId}): ${res.body.service_name} restarted safely.${waitedSuffix}`);
-  } else if (res.ok && status === "DENIED_BY_HUMAN") {
-    showFeedback("warn", `Request ${approvalId} rejected by operator.`);
-  } else if (status === "BLOCKED_BY_INTERLOCK_RECHECK") {
-    showFeedback("error", `HARD INTERLOCK BLOCKED (${approvalId}): ${res.body.reason}`);
-  } else if (status === "WELDING_STUCK_TIMEOUT") {
-    showFeedback("error", `WELDING STUCK TIMEOUT (${approvalId}): ${res.body.reason || "Machine remained in WELDING beyond safe-state wait window."}`);
-  } else if (status === "TIMEOUT_REACHED") {
-    showFeedback("warn", `Rollout timeout reached (${approvalId}): ${res.body.error}`);
-  } else {
-    showFeedback("error", `Decision failed (${status}): ${res.body?.reason || res.body?.error || "Unknown error"}`);
-  }
-
-  // Render Post-Action Agent Diagnosis panel if present
-  if (res.body?.post_action_diagnosis) {
-    renderPostActionDiagnosis({
-      approvalId,
-      status,
-      diagnosis: res.body.post_action_diagnosis,
-      threadId: res.body.thread_id || null,
-    });
-  }
-
-  await refreshAll(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2594,14 +2569,22 @@ function init() {
     if (!action) return;
 
     const btn = document.getElementById("modalConfirmBtn");
-    btn.disabled = true;
+    const dismissButtons = [
+      document.getElementById("modalCancelBtn"),
+      document.getElementById("modalCloseBtn"),
+    ];
+    [btn, ...dismissButtons].forEach((control) => {
+      control.disabled = true;
+    });
     btn.classList.add("is-loading");
 
     try {
       await submitApprovalDecision(action.approvalId, "APPROVE", action.note);
     } finally {
       btn.classList.remove("is-loading");
-      btn.disabled = false;
+      [btn, ...dismissButtons].forEach((control) => {
+        control.disabled = false;
+      });
       closeConfirmModal();
     }
   });

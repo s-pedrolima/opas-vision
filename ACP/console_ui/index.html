@@ -659,8 +659,9 @@
       <div class="modal-body">
         <p id="modalDescription"></p>
         <div class="modal-note">
-          A real-time safety interlock check runs immediately before execution. If the target asset is in an
-          unsafe operating state, the action will be blocked automatically and recorded in the audit ledger.
+          Before execution, the system performs a real-time safety check with Safe-State Wait (up to 20s if the
+          asset is actively welding). If the cycle remains stuck or the state cannot be verified (fail-closed),
+          the restart is aborted and recorded in the audit ledger.
         </div>
       </div>
       <div class="modal-foot">

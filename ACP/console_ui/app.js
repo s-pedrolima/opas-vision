@@ -98,7 +98,18 @@ function showFeedback(kind, message) {
 
 function shortTime(iso) {
   if (!iso) return "—";
-  return String(iso).replace("T", " ").replace("+00:00", "Z");
+  const value = String(iso);
+  const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value);
+  const hasIsoDateTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(value);
+
+  // Preserve naive space-separated local timestamps instead of interpreting them as UTC.
+  if (!hasTimezone && !hasIsoDateTime) return value;
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+
+  const pad = (part) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 function humanizeSlug(text) {

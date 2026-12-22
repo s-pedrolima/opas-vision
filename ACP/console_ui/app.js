@@ -60,6 +60,10 @@ const state = {
   },
 
   modalAction: null,
+
+  // In-flight async mutation tracking (prevents double/concurrent clicks)
+  pendingActions: new Set(),
+  pendingDecisionByApproval: new Map(),
 };
 
 // ---------------------------------------------------------------------------
@@ -95,7 +99,18 @@ function showFeedback(kind, message) {
 
 function shortTime(iso) {
   if (!iso) return "—";
-  return String(iso).replace("T", " ").replace("+00:00", "Z");
+  const value = String(iso);
+  const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value);
+  const hasIsoDateTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(value);
+
+  // Preserve naive space-separated local timestamps instead of interpreting them as UTC.
+  if (!hasTimezone && !hasIsoDateTime) return value;
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+
+  const pad = (part) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 function humanizeSlug(text) {
@@ -1076,6 +1091,8 @@ function renderWorkOrders(forceDetail = false) {
 }
 
 function renderTicketDetail(t, force = false) {
+  // Preserve in-flight loading state while a mutation on this ticket is pending
+  if (state.pendingActions.has(t.ticket_id) && !force) return;
   const fp = JSON.stringify(t);
   if (!force && fp === state.fingerprints.ticketDetail) return;
   state.fingerprints.ticketDetail = fp;
@@ -1154,21 +1171,35 @@ function renderTicketDetail(t, force = false) {
     btn.addEventListener("click", async () => {
       const newStatus = btn.dataset.ticketAction;
       const note = (document.getElementById("ticketNoteInput")?.value || "").trim();
-      btn.disabled = true;
+      const ticketId = t.ticket_id;
 
-      const res = await fetchJson(`/api/work-orders/${encodeURIComponent(t.ticket_id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus, note, operator: getOperatorName() }),
-      });
+      // Prevent concurrent mutations on this work order
+      if (state.pendingActions.has(ticketId)) return;
+      state.pendingActions.add(ticketId);
 
-      if (res.ok) {
-        showFeedback("success", `Work order ${t.ticket_id} updated to ${newStatus}.`);
-        await refreshAll(true);
-      } else {
-        showFeedback("error", `Unable to update ${t.ticket_id}: ${res.body?.error || res.status}`);
-        btn.disabled = false;
+      const detailPane = document.getElementById("ticketDetailPane");
+      detailPane?.querySelectorAll("button").forEach((b) => (b.disabled = true));
+      btn.classList.add("is-loading");
+
+      try {
+        const res = await fetchJson(`/api/work-orders/${encodeURIComponent(ticketId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: newStatus, note, operator: getOperatorName() }),
+        });
+
+        if (res.ok) {
+          showFeedback("success", `Work order ${ticketId} updated to ${newStatus}.`);
+        } else {
+          showFeedback("error", `Unable to update ${ticketId}: ${res.body?.error || res.status}`);
+        }
+      } finally {
+        state.pendingActions.delete(ticketId);
+        btn.classList.remove("is-loading");
+        detailPane?.querySelectorAll("button").forEach((b) => (b.disabled = false));
       }
+
+      await refreshAll(true);
     });
   });
 }
@@ -1202,13 +1233,15 @@ function renderApprovals() {
       .map((a) => {
         const args = a.arguments || {};
         const lastBlocked = a.last_blocked_attempt;
+        const pendingDecision = state.pendingDecisionByApproval.get(a.approval_id);
+        const isPending = Boolean(pendingDecision);
         const gate = findLiveInterlock(a.dcn_id, args.service_name);
         const isBlockedNow = gate ? !gate.passed : false;
         const gatePill = gate
           ? `<span class="pill ${gate.passed ? "pill-success" : "pill-danger"}" title="${esc(gate.reason)}">${gate.passed ? "GATE: READY" : "GATE: INTERLOCKED"}</span>`
           : "";
         return `
-          <article class="approval-entry pending ${isBlockedNow ? "interlocked" : ""}">
+          <article class="approval-entry pending ${isBlockedNow ? "interlocked" : ""} ${isPending ? "is-loading" : ""}" data-approval-id="${esc(a.approval_id)}" ${isPending ? 'data-busy="true"' : ""}>
             <div class="badge-row">
               <span class="pill pill-accent">PENDING APPROVAL</span>
               <span class="pill pill-neutral mono">${esc(a.dcn_id || "—")}</span>
@@ -1250,11 +1283,11 @@ function renderApprovals() {
 
             <div class="action-bar">
               <input class="note-input" id="appr-note-${esc(a.approval_id)}" type="text" placeholder="Operator note (recorded in audit log)..." />
-              <button class="btn btn-sm btn-danger" data-appr-decision="APPROVE" data-appr-id="${esc(a.approval_id)}" data-appr-svc="${esc(args.service_name || "")}" data-appr-dcn="${esc(a.dcn_id || "")}" type="button">
-                Approve &amp; Execute
+              <button class="btn btn-sm btn-danger" data-appr-decision="APPROVE" data-appr-id="${esc(a.approval_id)}" data-appr-svc="${esc(args.service_name || "")}" data-appr-dcn="${esc(a.dcn_id || "")}" type="button" ${isPending ? "disabled" : ""}>
+                ${pendingDecision === "APPROVE" ? '<span class="btn-spinner" aria-hidden="true"></span> Executing...' : "Approve &amp; Execute"}
               </button>
-              <button class="btn btn-sm btn-secondary" data-appr-decision="REJECT" data-appr-id="${esc(a.approval_id)}" data-appr-svc="${esc(args.service_name || "")}" data-appr-dcn="${esc(a.dcn_id || "")}" type="button">
-                Reject
+              <button class="btn btn-sm btn-secondary" data-appr-decision="REJECT" data-appr-id="${esc(a.approval_id)}" data-appr-svc="${esc(args.service_name || "")}" data-appr-dcn="${esc(a.dcn_id || "")}" type="button" ${isPending ? "disabled" : ""}>
+                ${pendingDecision === "REJECT" ? '<span class="btn-spinner" aria-hidden="true"></span> Rejecting...' : "Reject"}
               </button>
             </div>
           </article>
@@ -1263,17 +1296,19 @@ function renderApprovals() {
       .join("");
 
     pendingEl.querySelectorAll("[data-appr-decision]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const approvalId = btn.dataset.apprId;
+        if (state.pendingActions.has(approvalId)) return;
         const decision = btn.dataset.apprDecision;
         const serviceName = btn.dataset.apprSvc;
         const dcnId = btn.dataset.apprDcn;
         const note = (document.getElementById(`appr-note-${approvalId}`)?.value || "").trim();
 
         if (decision === "APPROVE") {
+          // The approval is locked only after the operator confirms the modal.
           openConfirmModal(approvalId, serviceName, dcnId, note);
         } else {
-          submitApprovalDecision(approvalId, "REJECT", note);
+          await submitApprovalDecision(approvalId, "REJECT", note);
         }
       });
     });
@@ -1315,49 +1350,81 @@ function openConfirmModal(approvalId, serviceName, dcnId, note) {
 }
 
 function closeConfirmModal() {
+  const action = state.modalAction;
+  // Keep the confirmation visible until the in-flight request and refresh finish.
+  if (action && state.pendingActions.has(action.approvalId)) return;
   state.modalAction = null;
   document.getElementById("confirmModal").classList.add("hidden");
 }
 
 async function submitApprovalDecision(approvalId, decision, note) {
-  if (decision === "APPROVE") {
-    showFeedback("warn", `Waiting for safe-state window & executing ${approvalId}...`);
-  }
-
-  const res = await fetchJson(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ decision, note, operator: getOperatorName() }),
-  });
-
-  const status = res.body?.status || `HTTP_${res.status}`;
-  if (res.ok && status === "EXECUTED") {
-    const waited = Number(res.body?.waited_sec ?? 0);
-    const waitedSuffix = waited > 0 ? ` (waited ${waited}s for safe state)` : "";
-    showFeedback("success", `Action EXECUTED (${approvalId}): ${res.body.service_name} restarted safely.${waitedSuffix}`);
-  } else if (res.ok && status === "DENIED_BY_HUMAN") {
-    showFeedback("warn", `Request ${approvalId} rejected by operator.`);
-  } else if (status === "BLOCKED_BY_INTERLOCK_RECHECK") {
-    showFeedback("error", `HARD INTERLOCK BLOCKED (${approvalId}): ${res.body.reason}`);
-  } else if (status === "WELDING_STUCK_TIMEOUT") {
-    showFeedback("error", `WELDING STUCK TIMEOUT (${approvalId}): ${res.body.reason || "Machine remained in WELDING beyond safe-state wait window."}`);
-  } else if (status === "TIMEOUT_REACHED") {
-    showFeedback("warn", `Rollout timeout reached (${approvalId}): ${res.body.error}`);
-  } else {
-    showFeedback("error", `Decision failed (${status}): ${res.body?.reason || res.body?.error || "Unknown error"}`);
-  }
-
-  // Render Post-Action Agent Diagnosis panel if present
-  if (res.body?.post_action_diagnosis) {
-    renderPostActionDiagnosis({
-      approvalId,
-      status,
-      diagnosis: res.body.post_action_diagnosis,
-      threadId: res.body.thread_id || null,
+  // Guard against concurrent mutations on the same approval
+  if (state.pendingActions.has(approvalId)) return;
+  state.pendingActions.add(approvalId);
+  state.pendingDecisionByApproval.set(approvalId, decision);
+  const card = [...document.querySelectorAll("article.approval-entry[data-approval-id]")]
+    .find((entry) => entry.dataset.approvalId === approvalId);
+  if (card) {
+    card.classList.add("is-loading");
+    card.setAttribute("data-busy", "true");
+    card.querySelectorAll("button").forEach((button) => {
+      button.disabled = true;
+      const buttonDecision = button.dataset.apprDecision;
+      if (buttonDecision === decision) {
+        button.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span> ${decision === "APPROVE" ? "Executing..." : "Rejecting..."}`;
+      }
     });
   }
 
-  await refreshAll(true);
+  try {
+    if (decision === "APPROVE") {
+      showFeedback("warn", `Waiting for safe-state window & executing ${approvalId}...`);
+    }
+
+    const res = await fetchJson(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision, note, operator: getOperatorName() }),
+    });
+
+    const status = res.body?.status || `HTTP_${res.status}`;
+    if (res.ok && status === "EXECUTED") {
+      const waited = Number(res.body?.waited_sec ?? 0);
+      const waitedSuffix = waited > 0 ? ` (waited ${waited}s for safe state)` : "";
+      showFeedback("success", `Action EXECUTED (${approvalId}): ${res.body.service_name} restarted safely.${waitedSuffix}`);
+    } else if (res.ok && status === "DENIED_BY_HUMAN") {
+      showFeedback("warn", `Request ${approvalId} rejected by operator.`);
+    } else if (status === "BLOCKED_BY_INTERLOCK_RECHECK") {
+      showFeedback("error", `HARD INTERLOCK BLOCKED (${approvalId}): ${res.body.reason}`);
+    } else if (status === "WELDING_STUCK_TIMEOUT") {
+      showFeedback("error", `WELDING STUCK TIMEOUT (${approvalId}): ${res.body.reason || "Machine remained in WELDING beyond safe-state wait window."}`);
+    } else if (status === "TIMEOUT_REACHED") {
+      showFeedback("warn", `Rollout timeout reached (${approvalId}): ${res.body.error}`);
+    } else {
+      showFeedback("error", `Decision failed (${status}): ${res.body?.reason || res.body?.error || "Unknown error"}`);
+    }
+
+    // Render Post-Action Agent Diagnosis panel if present
+    if (res.body?.post_action_diagnosis) {
+      renderPostActionDiagnosis({
+        approvalId,
+        status,
+        diagnosis: res.body.post_action_diagnosis,
+        threadId: res.body.thread_id || null,
+      });
+    }
+
+    await refreshAll(true);
+  } finally {
+    state.pendingActions.delete(approvalId);
+    state.pendingDecisionByApproval.delete(approvalId);
+    if (card) {
+      card.classList.remove("is-loading");
+      card.removeAttribute("data-busy");
+      card.querySelectorAll("button").forEach((button) => (button.disabled = false));
+    }
+    renderApprovals();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1767,15 +1834,48 @@ function renderAuditLog() {
           <td><span class="pill ${pillForDecision(entry.decision)}">${esc(entry.decision)}</span></td>
           <td>${esc(target)}</td>
           <td>
-            <details class="log-box" style="margin-top:0;">
-              <summary>Inspect</summary>
-              <pre>${esc(JSON.stringify(entry, null, 2))}</pre>
-            </details>
+            <button class="btn btn-sm btn-ghost" data-audit-inspect="${esc(entry.timestamp_utc)}" type="button" title="Inspect audit entry">Inspect</button>
           </td>
         </tr>
       `;
     })
     .join("");
+
+  // Wire up audit inspect buttons (delegated per render since innerHTML is rebuilt)
+  tbody.querySelectorAll("[data-audit-inspect]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ts = btn.dataset.auditInspect;
+      const entry = (state.data.audit || []).find((e) => shortTime(e.timestamp_utc) === ts);
+      if (!entry) return;
+      openAuditInspectModal(entry);
+    });
+  });
+}
+
+function openAuditInspectModal(entry) {
+  const modal = document.getElementById("auditInspectModal");
+  const statusPill = document.getElementById("auditInspectStatusPill");
+  const metaStrip = document.getElementById("auditInspectMetaStrip");
+  const jsonPre = document.getElementById("auditInspectJson");
+
+  statusPill.className = `pill ${pillForDecision(entry.decision)} mono`;
+  statusPill.textContent = entry.decision || "—";
+
+  metaStrip.innerHTML = `
+    <span class="meta-item"><strong>Timestamp</strong> ${esc(shortTime(entry.timestamp_utc))}</span>
+    <span class="meta-item"><strong>Actor</strong> ${esc(entry.actor)} (${esc(entry.mode || "—")})</span>
+    <span class="meta-item"><strong>Tool</strong> ${esc(entry.tool || "—")}</span>
+    <span class="meta-item"><strong>DCN</strong> ${esc(entry.dcn_id || "—")}</span>
+    <span class="meta-item"><strong>Status</strong> ${esc(entry.decision || "—")}</span>
+  `;
+
+  jsonPre.textContent = JSON.stringify(entry, null, 2);
+
+  modal.classList.remove("hidden");
+}
+
+function closeAuditInspectModal() {
+  document.getElementById("auditInspectModal").classList.add("hidden");
 }
 
 // ---------------------------------------------------------------------------
@@ -1977,6 +2077,7 @@ function setAiSending(sending) {
   const hasText = Boolean(input?.value?.trim());
   status.classList.toggle("hidden", !sending);
   btn.disabled = sending || !hasText;
+  btn.classList.toggle("is-loading", sending);
 }
 
 function appendAiUserMessage(text) {
@@ -2358,6 +2459,8 @@ function init() {
     if (ev.key === "Escape") {
       if (!document.getElementById("confirmModal").classList.contains("hidden")) {
         closeConfirmModal();
+      } else if (!document.getElementById("auditInspectModal").classList.contains("hidden")) {
+        closeAuditInspectModal();
       } else {
         setMobileMenuOpen(false);
       }
@@ -2473,10 +2576,35 @@ function init() {
   });
   document.getElementById("modalConfirmBtn").addEventListener("click", async () => {
     const action = state.modalAction;
-    closeConfirmModal();
-    if (action) {
+    if (!action) return;
+
+    const btn = document.getElementById("modalConfirmBtn");
+    const dismissButtons = [
+      document.getElementById("modalCancelBtn"),
+      document.getElementById("modalCloseBtn"),
+    ];
+    [btn, ...dismissButtons].forEach((control) => {
+      control.disabled = true;
+    });
+    btn.classList.add("is-loading");
+
+    try {
+      closeConfirmModal();
       await submitApprovalDecision(action.approvalId, "APPROVE", action.note);
+    } finally {
+      btn.classList.remove("is-loading");
+      [btn, ...dismissButtons].forEach((control) => {
+        control.disabled = false;
+      });
+      closeConfirmModal();
     }
+  });
+
+  // Audit Inspect Modal — close handlers
+  document.getElementById("auditInspectCloseBtn")?.addEventListener("click", closeAuditInspectModal);
+  document.getElementById("auditInspectDismissBtn")?.addEventListener("click", closeAuditInspectModal);
+  document.getElementById("auditInspectModal")?.addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) closeAuditInspectModal();
   });
 
   // ---------------------------------------------------------------------------

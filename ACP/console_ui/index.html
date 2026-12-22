@@ -362,7 +362,7 @@
                     <tr>
                       <th>Cycle</th>
                       <th>Phase</th>
-                      <th>Started (UTC)</th>
+                      <th>Started</th>
                       <th>Duration</th>
                       <th>Status</th>
                     </tr>
@@ -539,7 +539,7 @@
             <table class="clean-table">
               <thead>
                 <tr>
-                  <th>Time (UTC)</th>
+                  <th>Time</th>
                   <th>Asset</th>
                   <th>Actor</th>
                   <th>Action</th>
@@ -659,13 +659,32 @@
       <div class="modal-body">
         <p id="modalDescription"></p>
         <div class="modal-note">
-          A real-time safety interlock check runs immediately before execution. If the target asset is in an
-          unsafe operating state, the action will be blocked automatically and recorded in the audit ledger.
+          Before execution, the system performs a real-time safety check with Safe-State Wait (up to 20s if the
+          asset is actively welding). If the cycle remains stuck or the state cannot be verified (fail-closed),
+          the restart is aborted and recorded in the audit ledger.
         </div>
       </div>
       <div class="modal-foot">
         <button id="modalCancelBtn" class="btn btn-secondary" type="button">Cancel</button>
         <button id="modalConfirmBtn" class="btn btn-danger" type="button">Approve &amp; Execute</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Audit Entry Inspection Modal -->
+  <div id="auditInspectModal" class="audit-inspect-modal hidden" role="dialog" aria-modal="true" aria-labelledby="auditInspectHeadTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="auditInspectHeadTitle" class="modal-head-title">Audit Entry Inspection</h2>
+        <span id="auditInspectStatusPill" class="pill pill-neutral mono"></span>
+        <button id="auditInspectCloseBtn" class="modal-close" type="button" aria-label="Close audit inspection">×</button>
+      </div>
+      <div class="modal-meta-strip" id="auditInspectMetaStrip"></div>
+      <div class="modal-body">
+        <pre class="mono" id="auditInspectJson"></pre>
+      </div>
+      <div class="modal-foot">
+        <button id="auditInspectDismissBtn" class="btn btn-secondary" type="button">Dismiss</button>
       </div>
     </div>
   </div>
